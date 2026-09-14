@@ -1,7 +1,5 @@
 package com.mindtype.ai.keyboard.keyboard
-import androidx.compose.ui.platform.LocalContext
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -20,9 +18,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,6 +31,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -54,14 +50,18 @@ import com.mindtype.ai.keyboard.ai.IAIEngineService
 import com.mindtype.ai.keyboard.clipboard.AppDatabase
 import com.mindtype.ai.keyboard.clipboard.ClipboardItem
 import com.mindtype.ai.keyboard.clipboard.ClipboardManagerHelper
-import com.mindtype.ai.keyboard.engine.PredictiveEngine
-import com.mindtype.ai.keyboard.engine.TextNormalizer
+import com.mindtype.ai.keyboard.suggestions.CandidateItem
+import com.mindtype.ai.keyboard.suggestions.SuggestionBar
+import com.mindtype.ai.keyboard.suggestions.SuggestionPipeline
+import com.mindtype.ai.keyboard.suggestions.SuggestionType
 import com.mindtype.ai.keyboard.ui.AIDrawerLayout
 import com.mindtype.ai.keyboard.ui.GoogleEmojiPickerLayout
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 enum class ShiftState { LOWER, SHIFT_ONCE, CAPS_LOCK }
 enum class KeyboardPage { QWERTY, SYMBOLS_PRIMARY, SYMBOLS_SECONDARY, EMOJI, CLIPBOARD, AI }
@@ -72,10 +72,10 @@ class CleverKeyboardService : InputMethodService(),
     private var aiService: IAIEngineService? = null
     private var isBound = false
     private lateinit var clipboardHelper: ClipboardManagerHelper
-    private val predictiveEngine by lazy { PredictiveEngine.getInstance(this) }
+    private lateinit var suggestionPipeline: SuggestionPipeline
+
     private val keyboardScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var suggestionRequestVersion = 0L
-    private val suggestionsState = mutableStateOf<List<String>>(emptyList())
+    private val candidatesState = mutableStateOf<List<CandidateItem>>(emptyList())
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
@@ -106,7 +106,9 @@ class CleverKeyboardService : InputMethodService(),
 
         clipboardHelper = ClipboardManagerHelper(this)
         clipboardHelper.startListening()
-        predictiveEngine.initialize { result -> if (result.isSuccess) requestSuggestions() }
+
+        // Initialize the dynamic CLDR + language model pipeline
+        suggestionPipeline = SuggestionPipeline(applicationContext)
 
         try {
             val intent = Intent(this, com.mindtype.ai.keyboard.ai.AIEngineService::class.java)
@@ -141,13 +143,13 @@ class CleverKeyboardService : InputMethodService(),
                 StyledKeyboardEngineUI(
                     clipboardItems = clipboardItems,
                     onAITrigger = { prompt -> executeAITask(prompt) },
-                    suggestions = suggestionsState.value,
+                    candidates = candidatesState.value,
                     onKeyPress = ::commitKey,
-                    onSuggestionSelected = ::commitSuggestion,
-                    onBackspace = { handleSingleBackspace(); requestSuggestions() },
-                    onDeleteWord = { handleDeleteWordByWord(); requestSuggestions() },
+                    onCandidateSelected = ::handleCandidateClick,
+                    onBackspace = { handleSingleBackspace(); updateSuggestions() },
+                    onDeleteWord = { handleDeleteWordByWord(); updateSuggestions() },
                     onCursorMove = { steps -> moveCursorByOffset(steps) },
-                    onEnter = { learnFromEditorText(currentInputConnection?.getTextBeforeCursor(256, 0)?.toString().orEmpty()); handleEnterAction(); requestSuggestions() }
+                    onEnter = { handleEnterAction(); updateSuggestions() }
                 )
             }
         }
@@ -161,6 +163,54 @@ class CleverKeyboardService : InputMethodService(),
         }
 
         return rootLayout
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int,
+        newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        updateSuggestions()
+    }
+
+    private fun updateSuggestions() {
+        val ic = currentInputConnection ?: return
+        val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+        val suggestions = suggestionPipeline.processInput(textBeforeCursor)
+        candidatesState.value = suggestions
+    }
+
+    private fun handleCandidateClick(candidate: CandidateItem) {
+        val ic = currentInputConnection ?: return
+        val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+
+        when (candidate.type) {
+            SuggestionType.WORD_COMPLETION -> {
+                val tokens = textBeforeCursor.trimEnd().split(Regex("\\s+"))
+                val lastToken = tokens.lastOrNull() ?: ""
+
+                ic.deleteSurroundingText(lastToken.length, 0)
+                ic.commitText("${candidate.text} ", 1)
+
+                val prevWord = tokens.getOrNull(tokens.size - 2)
+                suggestionPipeline.learn(prevWord, candidate.text)
+            }
+
+            SuggestionType.NEXT_WORD_PREDICTION -> {
+                ic.commitText("${candidate.text} ", 1)
+
+                val tokens = textBeforeCursor.trim().split(Regex("\\s+"))
+                val lastWord = tokens.lastOrNull()
+                suggestionPipeline.learn(lastWord, candidate.text)
+            }
+
+            SuggestionType.EMOJI -> {
+                ic.commitText(candidate.text, 1)
+            }
+        }
+
+        updateSuggestions()
     }
 
     private fun moveCursorByOffset(steps: Int) {
@@ -204,8 +254,7 @@ class CleverKeyboardService : InputMethodService(),
         val info = currentInputEditorInfo
 
         if (info != null && info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0) {
-            val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
-            when (action) {
+            when (val action = info.imeOptions and EditorInfo.IME_MASK_ACTION) {
                 EditorInfo.IME_ACTION_GO,
                 EditorInfo.IME_ACTION_NEXT,
                 EditorInfo.IME_ACTION_SEARCH,
@@ -221,53 +270,8 @@ class CleverKeyboardService : InputMethodService(),
 
     private fun commitKey(text: String) {
         val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
-        if (TextNormalizer.isWordBoundary(text)) learnFromEditorText(before)
         ic.commitText(text, 1)
-        requestSuggestions()
-    }
-
-    private fun commitSuggestion(candidate: String) {
-        val ic = currentInputConnection ?: return
-        // Emoji candidates are inserted at the cursor. Word candidates replace the
-        // current token so selecting "hello" after "hel" never duplicates text.
-        if (candidate.any { !TextNormalizer.isWordCharacter(it) && it != '\'' && it != '\u2019' && it != '-' }) {
-            ic.commitText(candidate, 1)
-        } else {
-            val before = ic.getTextBeforeCursor(TextNormalizer.MAX_TOKEN_LENGTH, 0)?.toString().orEmpty()
-            val activeLength = trailingTokenLength(before)
-            if (activeLength > 0) ic.deleteSurroundingText(activeLength, 0)
-            ic.commitText("$candidate ", 1)
-            learnFromEditorText(before.dropLast(activeLength) + candidate)
-        }
-        requestSuggestions()
-    }
-
-    private fun learnFromEditorText(textBeforeBoundary: String) {
-        val context = TextNormalizer.editorContext(textBeforeBoundary)
-        val typed = context.activePrefix.takeIf { it.isNotEmpty() } ?: context.previousWord ?: return
-        val prior = if (context.activePrefix.isNotEmpty()) context.previousWord else context.wordBeforePrevious
-        val beforePrior = if (context.activePrefix.isNotEmpty()) context.wordBeforePrevious else null
-        predictiveEngine.learnTypingPattern(prior, typed, beforePrior)
-    }
-
-    private fun requestSuggestions() {
-        val requestVersion = ++suggestionRequestVersion
-        val before = currentInputConnection?.getTextBeforeCursor(256, 0)?.toString().orEmpty()
-        keyboardScope.launch {
-            val candidates = predictiveEngine.getSuggestionsForEditorText(before)
-            if (requestVersion == suggestionRequestVersion) suggestionsState.value = candidates
-        }
-    }
-
-    private fun trailingTokenLength(text: String): Int {
-        var length = 0
-        for (index in text.lastIndex downTo 0) {
-            val character = text[index]
-            if (!TextNormalizer.isWordCharacter(character) && character != '\'' && character != '\u2019' && character != '-') break
-            length++
-        }
-        return length
+        updateSuggestions()
     }
 
     private fun executeAITask(promptPrefix: String) {
@@ -313,6 +317,7 @@ class CleverKeyboardService : InputMethodService(),
         super.onStartInputView(info, restarting)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        updateSuggestions()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -341,8 +346,8 @@ fun StyledKeyboardEngineUI(
     onDeleteWord: () -> Unit,
     onCursorMove: (Int) -> Unit,
     onEnter: () -> Unit,
-    suggestions: List<String>,
-    onSuggestionSelected: (String) -> Unit
+    candidates: List<CandidateItem>,
+    onCandidateSelected: (CandidateItem) -> Unit
 ) {
     var page by remember { mutableStateOf(KeyboardPage.QWERTY) }
     var shiftState by remember { mutableStateOf(ShiftState.LOWER) }
@@ -385,38 +390,18 @@ fun StyledKeyboardEngineUI(
             }
         }
 
-        // ROW 2: Word Suggestions Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(40.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            suggestions.take(3).forEachIndexed { index, word ->
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable {
-                            onSuggestionSelected(word)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(text = word, color = Color.White, fontSize = 17.sp)
-                }
+        // ROW 2: Fixed Suggestion Bar (Only visible on typing panels)
+        val isTypingPage = page == KeyboardPage.QWERTY ||
+                page == KeyboardPage.SYMBOLS_PRIMARY ||
+                page == KeyboardPage.SYMBOLS_SECONDARY
 
-                if (index < 2) {
-                    Text("|", color = Color(0xFF22222A), fontSize = 16.sp)
-                }
-            }
-            repeat(3 - suggestions.take(3).size) { index ->
-                Spacer(modifier = Modifier.weight(1f))
-                if (index < 2) Text("|", color = Color(0xFF22222A), fontSize = 16.sp)
-            }
+        if (isTypingPage) {
+            SuggestionBar(
+                candidates = candidates,
+                onCandidateSelected = onCandidateSelected
+            )
+            Spacer(modifier = Modifier.height(4.dp))
         }
-
-        Spacer(modifier = Modifier.height(4.dp))
 
         // ROW 3: Interactive Layout Area
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -456,9 +441,7 @@ fun StyledKeyboardEngineUI(
                                 }
                                 lastShiftTapTime = currentTime
                             },
-                            onBackspace = {
-                                onBackspace()
-                            },
+                            onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
                             onModeToggle = { page = KeyboardPage.SYMBOLS_PRIMARY },
                             onEnter = onEnter,
@@ -466,12 +449,9 @@ fun StyledKeyboardEngineUI(
                             onCursorMove = onCursorMove
                         )
                     }
-
                     KeyboardPage.SYMBOLS_PRIMARY -> {
                         PrimarySymbolsLayout(
-                            onKeyInput = { char ->
-                                onKeyPress(char)
-                            },
+                            onKeyInput = { char -> onKeyPress(char) },
                             onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
                             onSwitchToQwerty = { page = KeyboardPage.QWERTY },
@@ -481,12 +461,9 @@ fun StyledKeyboardEngineUI(
                             onCursorMove = onCursorMove
                         )
                     }
-
                     KeyboardPage.SYMBOLS_SECONDARY -> {
                         SecondarySymbolsLayout(
-                            onKeyInput = { char ->
-                                onKeyPress(char)
-                            },
+                            onKeyInput = { char -> onKeyPress(char) },
                             onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
                             onSwitchToQwerty = { page = KeyboardPage.QWERTY },
@@ -496,14 +473,12 @@ fun StyledKeyboardEngineUI(
                             onCursorMove = onCursorMove
                         )
                     }
-
                     KeyboardPage.EMOJI -> {
                         GoogleEmojiPickerLayout(
                             onEmojiClick = { emoji -> onKeyPress(emoji) },
                             onBackToQwerty = { page = KeyboardPage.QWERTY }
                         )
                     }
-
                     KeyboardPage.CLIPBOARD -> {
                         val coroutineScope = rememberCoroutineScope()
                         val context = LocalContext.current
@@ -536,37 +511,217 @@ fun StyledKeyboardEngineUI(
                     }
                 }
             }
-
-            if (isTrackpadActive) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .background(Color(0xEE0D0D12), RoundedCornerShape(12.dp))
-                        .pointerInput(Unit) {
-                            var totalDragX = 0f
-                            detectDragGestures(
-                                onDragEnd = { isTrackpadActive = false },
-                                onDragCancel = { isTrackpadActive = false }
-                            ) { change, dragAmount ->
-                                change.consume()
-                                totalDragX += dragAmount.x
-                                if (totalDragX > 20f) {
-                                    onCursorMove(1)
-                                    totalDragX = 0f
-                                } else if (totalDragX < -20f) {
-                                    onCursorMove(-1)
-                                    totalDragX = 0f
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("👈 Glide Finger Across Keyboard to Move Cursor 👉", color = Color(0xFF81D4FA), fontSize = 15.sp)
-                }
-            }
         }
     }
 }
+//@Composable
+//fun StyledKeyboardEngineUI(
+//    clipboardItems: List<ClipboardItem>,
+//    onAITrigger: (String) -> Unit,
+//    onKeyPress: (String) -> Unit,
+//    onBackspace: () -> Unit,
+//    onDeleteWord: () -> Unit,
+//    onCursorMove: (Int) -> Unit,
+//    onEnter: () -> Unit,
+//    candidates: List<CandidateItem>,
+//    onCandidateSelected: (CandidateItem) -> Unit
+//) {
+//    var page by remember { mutableStateOf(KeyboardPage.QWERTY) }
+//    var shiftState by remember { mutableStateOf(ShiftState.LOWER) }
+//    var lastShiftTapTime by remember { mutableLongStateOf(0L) }
+//    var isTrackpadActive by remember { mutableStateOf(false) }
+//
+//    Column(
+//        modifier = Modifier
+//            .fillMaxWidth()
+//            .background(Color(0xFF000000))
+//            .padding(vertical = 4.dp, horizontal = 2.dp)
+//    ) {
+//        // ROW 1: Blue Icon AI Toolbar
+//        Row(
+//            modifier = Modifier
+//                .fillMaxWidth()
+//                .height(44.dp)
+//                .horizontalScroll(rememberScrollState())
+//                .padding(horizontal = 4.dp),
+//            verticalAlignment = Alignment.CenterVertically
+//        ) {
+//            BlueIconBadge("✨") { page = KeyboardPage.AI }
+//            BlueIconBadge("📝") { onAITrigger("Rephrase and improve") }
+//            BlueIconBadge("🤖") { onAITrigger("Ask ChatGPT") }
+//            BlueIconBadge("📋") { page = KeyboardPage.CLIPBOARD }
+//            BlueIconBadge("文A") { onAITrigger("Translate to English") }
+//
+//            Spacer(modifier = Modifier.width(8.dp))
+//            Text("|", color = Color(0xFF33333D), fontSize = 18.sp)
+//            Spacer(modifier = Modifier.width(8.dp))
+//
+//            IconButton(onClick = { page = KeyboardPage.EMOJI }) {
+//                Text("😀", fontSize = 20.sp)
+//            }
+//            IconButton(onClick = { }) {
+//                Text("•••", color = Color.White, fontSize = 16.sp)
+//            }
+//            IconButton(onClick = { }) {
+//                Icon(Icons.Default.Mic, contentDescription = "Voice", tint = Color(0xFF536DFE))
+//            }
+//        }
+//
+//        // ROW 2: Dynamic Suggestion Bar
+//        SuggestionBar(
+//            candidates = candidates,
+//            onCandidateSelected = onCandidateSelected
+//        )
+//
+//        Spacer(modifier = Modifier.height(4.dp))
+//
+//        // ROW 3: Interactive Layout Area
+//        Box(modifier = Modifier.fillMaxWidth()) {
+//            val keyAlpha = if (isTrackpadActive) 0.15f else 1.0f
+//
+//            Column(modifier = Modifier.alpha(keyAlpha)) {
+//                when (page) {
+//                    KeyboardPage.AI -> {
+//                        AIDrawerLayout(
+//                            onPromptSelect = { promptPrefix ->
+//                                onAITrigger(promptPrefix)
+//                                page = KeyboardPage.QWERTY
+//                            },
+//                            onCustomPromptSubmit = { customPrompt ->
+//                                onAITrigger(customPrompt)
+//                                page = KeyboardPage.QWERTY
+//                            },
+//                            onBackToQwerty = { page = KeyboardPage.QWERTY }
+//                        )
+//                    }
+//                    KeyboardPage.QWERTY -> {
+//                        QwertyLayout(
+//                            shiftState = shiftState,
+//                            onKeyInput = { char ->
+//                                onKeyPress(char)
+//                                if (shiftState == ShiftState.SHIFT_ONCE) shiftState = ShiftState.LOWER
+//                            },
+//                            onShiftClick = {
+//                                val currentTime = System.currentTimeMillis()
+//                                shiftState = if (currentTime - lastShiftTapTime < 300) {
+//                                    ShiftState.CAPS_LOCK
+//                                } else {
+//                                    when (shiftState) {
+//                                        ShiftState.LOWER -> ShiftState.SHIFT_ONCE
+//                                        ShiftState.SHIFT_ONCE, ShiftState.CAPS_LOCK -> ShiftState.LOWER
+//                                    }
+//                                }
+//                                lastShiftTapTime = currentTime
+//                            },
+//                            onBackspace = onBackspace,
+//                            onDeleteWord = onDeleteWord,
+//                            onModeToggle = { page = KeyboardPage.SYMBOLS_PRIMARY },
+//                            onEnter = onEnter,
+//                            onTrackpadStateChange = { active -> isTrackpadActive = active },
+//                            onCursorMove = onCursorMove
+//                        )
+//                    }
+//
+//                    KeyboardPage.SYMBOLS_PRIMARY -> {
+//                        PrimarySymbolsLayout(
+//                            onKeyInput = { char ->
+//                                onKeyPress(char)
+//                            },
+//                            onBackspace = onBackspace,
+//                            onDeleteWord = onDeleteWord,
+//                            onSwitchToQwerty = { page = KeyboardPage.QWERTY },
+//                            onSwitchToSecondary = { page = KeyboardPage.SYMBOLS_SECONDARY },
+//                            onEnter = onEnter,
+//                            onTrackpadStateChange = { active -> isTrackpadActive = active },
+//                            onCursorMove = onCursorMove
+//                        )
+//                    }
+//
+//                    KeyboardPage.SYMBOLS_SECONDARY -> {
+//                        SecondarySymbolsLayout(
+//                            onKeyInput = { char ->
+//                                onKeyPress(char)
+//                            },
+//                            onBackspace = onBackspace,
+//                            onDeleteWord = onDeleteWord,
+//                            onSwitchToQwerty = { page = KeyboardPage.QWERTY },
+//                            onSwitchToPrimary = { page = KeyboardPage.SYMBOLS_PRIMARY },
+//                            onEnter = onEnter,
+//                            onTrackpadStateChange = { active -> isTrackpadActive = active },
+//                            onCursorMove = onCursorMove
+//                        )
+//                    }
+//
+//                    KeyboardPage.EMOJI -> {
+//                        GoogleEmojiPickerLayout(
+//                            onEmojiClick = { emoji -> onKeyPress(emoji) },
+//                            onBackToQwerty = { page = KeyboardPage.QWERTY }
+//                        )
+//                    }
+//
+//                    KeyboardPage.CLIPBOARD -> {
+//                        val coroutineScope = rememberCoroutineScope()
+//                        val context = LocalContext.current
+//                        val db = remember(context) { AppDatabase.getDatabase(context) }
+//                        val dao = remember(db) { db.clipboardDao() }
+//
+//                        ClipboardDrawerLayout(
+//                            items = clipboardItems,
+//                            onItemClick = { text ->
+//                                onKeyPress(text)
+//                                page = KeyboardPage.QWERTY
+//                            },
+//                            onTogglePin = { item ->
+//                                coroutineScope.launch(Dispatchers.IO) {
+//                                    dao.updateItem(item.copy(isPinned = !item.isPinned))
+//                                }
+//                            },
+//                            onDeleteItem = { item ->
+//                                coroutineScope.launch(Dispatchers.IO) {
+//                                    dao.deleteItem(item)
+//                                }
+//                            },
+//                            onClearAllUnpinned = {
+//                                coroutineScope.launch(Dispatchers.IO) {
+//                                    dao.clearUnpinned()
+//                                }
+//                            },
+//                            onBackToQwerty = { page = KeyboardPage.QWERTY }
+//                        )
+//                    }
+//                }
+//            }
+//
+//            if (isTrackpadActive) {
+//                Box(
+//                    modifier = Modifier
+//                        .matchParentSize()
+//                        .background(Color(0xEE0D0D12), RoundedCornerShape(12.dp))
+//                        .pointerInput(Unit) {
+//                            var totalDragX = 0f
+//                            detectDragGestures(
+//                                onDragEnd = { isTrackpadActive = false },
+//                                onDragCancel = { isTrackpadActive = false }
+//                            ) { change, dragAmount ->
+//                                change.consume()
+//                                totalDragX += dragAmount.x
+//                                if (totalDragX > 20f) {
+//                                    onCursorMove(1)
+//                                    totalDragX = 0f
+//                                } else if (totalDragX < -20f) {
+//                                    onCursorMove(-1)
+//                                    totalDragX = 0f
+//                                }
+//                            }
+//                        },
+//                    contentAlignment = Alignment.Center
+//                ) {
+//                    Text("👈 Glide Finger Across Keyboard to Move Cursor 👉", color = Color(0xFF81D4FA), fontSize = 15.sp)
+//                }
+//            }
+//        }
+//    }
+//}
 
 @Composable
 fun ClipboardDrawerLayout(
@@ -583,7 +738,6 @@ fun ClipboardDrawerLayout(
             .height(220.dp)
             .padding(4.dp)
     ) {
-        // Toolbar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -651,7 +805,6 @@ fun ClipboardDrawerLayout(
                             )
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                // Pin/Unpin Icon Button
                                 IconButton(
                                     onClick = { onTogglePin(item) },
                                     modifier = Modifier.size(28.dp)
@@ -662,7 +815,6 @@ fun ClipboardDrawerLayout(
                                     )
                                 }
 
-                                // Delete Icon Button
                                 IconButton(
                                     onClick = { onDeleteItem(item) },
                                     modifier = Modifier.size(28.dp)
@@ -807,7 +959,7 @@ fun PrimarySymbolsLayout(
         Row(modifier = Modifier.fillMaxWidth()) {
             KeyTile(text = "ABC", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToQwerty() }
             KeyTile(text = ",", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(",") }
-            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) {}
+            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onSwitchToSecondary() }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(3.5f),
@@ -865,7 +1017,7 @@ fun SecondarySymbolsLayout(
         Row(modifier = Modifier.fillMaxWidth()) {
             KeyTile(text = "ABC", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToQwerty() }
             KeyTile(text = "<", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput("<") }
-            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) {}
+            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onSwitchToPrimary() }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(3.5f),
@@ -916,6 +1068,7 @@ fun KeyTile(
     }
 }
 
+@Suppress("SpellCheckingInspection")
 @Composable
 fun SpacebarTrackpadKey(
     modifier: Modifier = Modifier,
@@ -997,46 +1150,5 @@ fun RepeatingDeleteKey(
         contentAlignment = Alignment.Center
     ) {
         Text(text = "⌫", color = Color.White, fontSize = 18.sp)
-    }
-}
-
-@Composable
-fun EmojiPickerLayout(
-    onEmojiClick: (String) -> Unit,
-    onBackToQwerty: () -> Unit
-) {
-    val emojis = emptyList<String>()
-
-    Column(modifier = Modifier.height(220.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Button(onClick = onBackToQwerty, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF26262E))) {
-                Text("← ABC", color = Color.White)
-            }
-            Text("Emojis", color = Color.Gray, fontSize = 12.sp)
-        }
-
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(7),
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(4.dp)
-        ) {
-            items(emojis) { emoji ->
-                Box(
-                    modifier = Modifier
-                        .padding(4.dp)
-                        .clickable { onEmojiClick(emoji) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(text = emoji, fontSize = 22.sp)
-                }
-            }
-        }
     }
 }
