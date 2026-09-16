@@ -5,167 +5,195 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.min
-
-class TrieNode {
-    val children: MutableMap<Char, TrieNode> = mutableMapOf()
-    var isEndOfWord: Boolean = false
-    var frequency: Long = 0
-}
 
 class DynamicLanguageModel(private val context: Context) {
 
-    private val root = TrieNode()
-    private val biGramModel = mutableMapOf<String, MutableMap<String, Long>>()
-    var isLoaded = false
-        private set
+    private val nonAlphaRegex = Regex("[^a-zA-Z]")
 
-    suspend fun loadDictionaryFromAssets() = withContext(Dispatchers.IO) {
+    private class FastTrieNode {
+        var isEndOfWord: Boolean = false
+        var frequency: Int = 0
+        val children: Array<FastTrieNode?> = arrayOfNulls(26)
+    }
+
+    private val root = FastTrieNode()
+    private val dictionaryWords = CopyOnWriteArrayList<String>()
+    private val bigramMap = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
+
+    suspend fun loadDictionaryFromAssets(fileName: String = "dictionary.txt") = withContext(Dispatchers.IO) {
         try {
-            val inputStream = context.assets.open("dictionary.txt")
-            val reader = BufferedReader(InputStreamReader(inputStream))
+            context.assets.open(fileName).use { inputStream ->
+                BufferedReader(InputStreamReader(inputStream)).use { reader ->
+                    var line: String? = reader.readLine()
+                    while (line != null) {
+                        val cleanLine = line.trim()
+                        if (cleanLine.isNotEmpty()) {
+                            val parts = cleanLine.split(",")
+                            val rawWord = parts[0]
+                            val freq = if (parts.size > 1) parts[1].toIntOrNull() ?: 1 else 1
 
-            var previousWord: String? = null
-
-            reader.forEachLine { line ->
-                val parts = line.lowercase().trim().split(Regex("\\s+"))
-                if (parts.isNotEmpty()) {
-                    val word = parts[0]
-                    val freq = parts.getOrNull(1)?.toLongOrNull() ?: 1L
-
-                    insertTrie(word, freq)
-
-                    previousWord?.let { prev ->
-                        val nextMap = biGramModel.getOrPut(prev) { mutableMapOf() }
-                        nextMap[word] = (nextMap[word] ?: 0L) + freq
+                            val word = nonAlphaRegex.replace(rawWord, "").lowercase()
+                            if (word.length >= 2 || word == "a" || word == "i") {
+                                insertTrie(word, freq)
+                                if (!dictionaryWords.contains(word)) {
+                                    dictionaryWords.add(word)
+                                }
+                            }
+                        }
+                        line = reader.readLine()
                     }
-                    previousWord = word
                 }
             }
-            isLoaded = true
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
-    private fun insertTrie(word: String, freq: Long) {
+    @Synchronized
+    private fun insertTrie(word: String, frequency: Int) {
         var current = root
-        for (ch in word) {
-            current = current.children.getOrPut(ch) { TrieNode() }
+        for (char in word) {
+            val index = char - 'a'
+            if (index in 0..25) {
+                if (current.children[index] == null) {
+                    current.children[index] = FastTrieNode()
+                }
+                current = current.children[index]!!
+            }
         }
         current.isEndOfWord = true
-        current.frequency += freq
+        current.frequency = (current.frequency + frequency).coerceAtMost(100000)
+    }
+
+    fun isExactWordInDictionary(word: String): Boolean {
+        val clean = nonAlphaRegex.replace(word, "").lowercase()
+        var current = root
+        for (char in clean) {
+            val index = char - 'a'
+            if (index !in 0..25 || current.children[index] == null) return false
+            current = current.children[index]!!
+        }
+        return current.isEndOfWord
     }
 
     fun completeCurrentWord(prefix: String, limit: Int = 3): List<String> {
-        if (prefix.isBlank() || !isLoaded) return emptyList()
         val cleanPrefix = prefix.lowercase()
+        if (cleanPrefix.isEmpty()) return emptyList()
+
         var current = root
-
-        var nodeExists = true
-        for (ch in cleanPrefix) {
-            current = current.children[ch] ?: run {
-                nodeExists = false
-                root
+        for (char in cleanPrefix) {
+            val index = char - 'a'
+            if (index !in 0..25 || current.children[index] == null) {
+                return emptyList()
             }
-            if (!nodeExists) break
+            current = current.children[index]!!
         }
 
-        val results = mutableListOf<Pair<String, Long>>()
+        val results = mutableListOf<Pair<String, Int>>()
+        collectWords(current, StringBuilder(cleanPrefix), results)
 
-        if (nodeExists) {
-            collectWords(current, cleanPrefix, results)
-        }
-
-        // If direct prefix matching yields fewer results, run Fuzzy Correction (Edit Distance)
-        if (results.size < limit) {
-            val fuzzyMatches = mutableListOf<Pair<String, Long>>()
-            collectFuzzyMatches(root, "", cleanPrefix, fuzzyMatches, maxDistance = 2)
-            results.addAll(fuzzyMatches)
-        }
-
-        return results.distinctBy { it.first }
+        return results
             .sortedByDescending { it.second }
-            .map { it.first }
             .take(limit)
+            .map { it.first }
     }
 
-    private fun collectWords(node: TrieNode, currentPrefix: String, results: MutableList<Pair<String, Long>>) {
-        if (node.isEndOfWord) {
-            results.add(Pair(currentPrefix, node.frequency))
-        }
-        for ((ch, child) in node.children) {
-            collectWords(child, currentPrefix + ch, results)
-        }
-    }
+    fun correctSpelling(misspelledWord: String, limit: Int = 3): List<String> {
+        val target = misspelledWord.lowercase()
+        if (target.length < 2) return emptyList()
 
-    /**
-     * Finds candidates within a max edit distance (handles typos like "secnario" -> "scenario")
-     */
-    private fun collectFuzzyMatches(
-        node: TrieNode,
-        currentWord: String,
-        target: String,
-        results: MutableList<Pair<String, Long>>,
-        maxDistance: Int
-    ) {
-        if (node.isEndOfWord && currentWord.length >= target.length - 1) {
-            val distance = computeLevenshteinDistance(currentWord, target)
-            if (distance <= maxDistance) {
-                // Adjust score based on edit distance penalty
-                val adjustedScore = node.frequency / (distance + 1)
-                results.add(Pair(currentWord, adjustedScore))
+        val candidates = mutableListOf<Pair<String, Int>>()
+
+        for (word in dictionaryWords) {
+            if (kotlin.math.abs(word.length - target.length) <= 2) {
+                val distance = computeLevenshteinDistance(target, word)
+                // Allow distance up to 2 for short words so "teh" -> "the" works correctly
+                val maxAllowedDistance = if (target.length <= 3) 2 else 2
+
+                if (distance in 1..maxAllowedDistance) {
+                    candidates.add(Pair(word, distance))
+                }
             }
         }
 
-        if (currentWord.length > target.length + maxDistance) return
-
-        for ((ch, child) in node.children) {
-            collectFuzzyMatches(child, currentWord + ch, target, results, maxDistance)
-        }
-    }
-
-    private fun computeLevenshteinDistance(s1: String, s2: String): Int {
-        val dp = Array(s1.length + 1) { IntArray(s2.length + 1) }
-        for (i in 0..s1.length) dp[i][0] = i
-        for (j in 0..s2.length) dp[0][j] = j
-
-        for (i in 1..s1.length) {
-            for (j in 1..s2.length) {
-                val cost = if (s1[i - 1] == s2[j - 1]) 0 else 1
-                dp[i][j] = minOf(
-                    dp[i - 1][j] + 1,
-                    dp[i][j - 1] + 1,
-                    dp[i - 1][j - 1] + cost
-                )
-            }
-        }
-        return dp[s1.length][s2.length]
+        return candidates
+            .sortedWith(compareBy({ it.second }, { it.first.length }))
+            .take(limit)
+            .map { it.first }
     }
 
     fun predictNextWords(previousWord: String, limit: Int = 3): List<String> {
-        if (!isLoaded) return emptyList()
-        val cleanPrev = previousWord.lowercase().trim()
-        val nextMap = biGramModel[cleanPrev] ?: return emptyList()
+        val cleanPrev = nonAlphaRegex.replace(previousWord, "").lowercase()
+        if (cleanPrev.isEmpty()) return emptyList()
 
-        return nextMap.entries
+        val nextWordsMap = bigramMap[cleanPrev] ?: return emptyList()
+
+        return nextWordsMap.entries
             .sortedByDescending { it.value }
-            .map { it.key }
             .take(limit)
+            .map { it.key }
     }
 
-    fun learnWord(prevWord: String?, currentWord: String) {
-        val w2 = currentWord.lowercase().trim()
-        if (w2.isBlank()) return
+    fun learnWord(previousWord: String?, typedWord: String) {
+        val cleanNext = nonAlphaRegex.replace(typedWord, "").lowercase()
+        if (cleanNext.isEmpty()) return
 
-        insertTrie(w2, 10)
+        insertTrie(cleanNext, 50)
+        if (!dictionaryWords.contains(cleanNext)) {
+            dictionaryWords.add(cleanNext)
+        }
 
-        prevWord?.let {
-            val w1 = it.lowercase().trim()
-            if (w1.isNotBlank()) {
-                val nextMap = biGramModel.getOrPut(w1) { mutableMapOf() }
-                nextMap[w2] = (nextMap[w2] ?: 0L) + 10
+        if (!previousWord.isNullOrEmpty()) {
+            val cleanPrev = nonAlphaRegex.replace(previousWord, "").lowercase()
+            if (cleanPrev.isNotEmpty()) {
+                val nextMap = bigramMap.getOrPut(cleanPrev) { ConcurrentHashMap() }
+                nextMap.compute(cleanNext) { _, currentFreq -> (currentFreq ?: 0) + 10 }
             }
         }
+    }
+
+    private fun collectWords(
+        node: FastTrieNode,
+        currentWord: StringBuilder,
+        results: MutableList<Pair<String, Int>>
+    ) {
+        if (node.isEndOfWord) {
+            results.add(Pair(currentWord.toString(), node.frequency))
+        }
+        for (i in 0 until 26) {
+            val child = node.children[i]
+            if (child != null) {
+                currentWord.append(('a' + i))
+                collectWords(child, currentWord, results)
+                currentWord.deleteCharAt(currentWord.length - 1)
+            }
+        }
+    }
+
+    private fun computeLevenshteinDistance(lhs: CharSequence, rhs: CharSequence): Int {
+        val lhsLen = lhs.length
+        val rhsLen = rhs.length
+
+        var cost = IntArray(lhsLen + 1) { it }
+        var newCost = IntArray(lhsLen + 1)
+
+        for (i in 1..rhsLen) {
+            newCost[0] = i
+            for (j in 1..lhsLen) {
+                val match = if (lhs[j - 1] == rhs[i - 1]) 0 else 1
+                val costReplace = cost[j - 1] + match
+                val costInsert = cost[j] + 1
+                val costDelete = newCost[j - 1] + 1
+
+                newCost[j] = min(min(costInsert, costDelete), costReplace)
+            }
+            val swap = cost
+            cost = newCost
+            newCost = swap
+        }
+        return cost[lhsLen]
     }
 }
