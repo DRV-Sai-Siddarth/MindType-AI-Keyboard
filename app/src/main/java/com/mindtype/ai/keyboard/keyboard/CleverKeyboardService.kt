@@ -1,13 +1,19 @@
 package com.mindtype.ai.keyboard.keyboard
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -37,6 +43,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -63,15 +70,17 @@ import com.mindtype.ai.keyboard.ui.AIDrawerLayout
 import com.mindtype.ai.keyboard.ui.GoogleEmojiPickerLayout
 import com.mindtype.ai.keyboard.ui.MainActivity
 import com.mindtype.ai.keyboard.ui.TranslateDrawerLayout
+import com.mindtype.ai.keyboard.ui.VoiceInputDrawerLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 enum class ShiftState { LOWER, SHIFT_ONCE, CAPS_LOCK }
-enum class KeyboardPage { QWERTY, SYMBOLS_PRIMARY, SYMBOLS_SECONDARY, EMOJI, CLIPBOARD, AI, TRANSLATE }
+enum class KeyboardPage { QWERTY, SYMBOLS_PRIMARY, SYMBOLS_SECONDARY, EMOJI, CLIPBOARD, AI, TRANSLATE, VOICE }
 
 class CleverKeyboardService : InputMethodService(),
     LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
@@ -93,6 +102,14 @@ class CleverKeyboardService : InputMethodService(),
     private val translatedOutputState = mutableStateOf("")
     private val isTranslatingState = mutableStateOf(false)
     private val translateStatusState = mutableStateOf<String?>(null)
+
+    // Voice Speech-to-Text state
+    private var speechRecognizer: SpeechRecognizer? = null
+    private val hasMicPermissionState = mutableStateOf(false)
+    private val isListeningState = mutableStateOf(false)
+    private val voiceRmsState = mutableFloatStateOf(0f)
+    private val voicePartialTextState = mutableStateOf("")
+    private val voiceErrorState = mutableStateOf<String?>(null)
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
@@ -124,6 +141,7 @@ class CleverKeyboardService : InputMethodService(),
         apiKeyManager = GroqApiKeyManager(applicationContext)
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         targetLanguageState.value = apiKeyManager.getTargetLanguage()
+        hasMicPermissionState.value = checkMicPermission()
 
         clipboardHelper = ClipboardManagerHelper(this)
         clipboardHelper.startListening()
@@ -135,6 +153,13 @@ class CleverKeyboardService : InputMethodService(),
         }
 
         bindAIEngineService()
+    }
+
+    private fun checkMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun bindAIEngineService() {
@@ -153,6 +178,134 @@ class CleverKeyboardService : InputMethodService(),
         startActivity(intent)
     }
 
+    private fun startVoiceListening() {
+        hasMicPermissionState.value = checkMicPermission()
+        if (!hasMicPermissionState.value) {
+            voiceErrorState.value = "Microphone permission not granted."
+            return
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            voiceErrorState.value = "Speech recognition service is not available on this device."
+            return
+        }
+
+        stopVoiceListening(commitPending = false)
+
+        voiceErrorState.value = null
+        voicePartialTextState.value = ""
+        voiceRmsState.value = 0f
+
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListeningState.value = true
+                voiceErrorState.value = null
+            }
+
+            override fun onBeginningOfSpeech() {
+                isListeningState.value = true
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {
+                voiceRmsState.floatValue = rmsdB
+            }
+
+            override fun onBufferReceived(buffer: ByteArray?) {}
+
+            override fun onEndOfSpeech() {
+                isListeningState.value = false
+            }
+
+            override fun onError(error: Int) {
+                isListeningState.value = false
+                voiceRmsState.floatValue = 0f
+                currentInputConnection?.finishComposingText()
+
+                voiceErrorState.value = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap mic to try again."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap mic to try again."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
+                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+                    else -> "Voice input stopped (code $error). Tap mic to retry."
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListeningState.value = false
+                voiceRmsState.floatValue = 0f
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val finalSpoken = matches?.firstOrNull()?.trim().orEmpty()
+
+                val ic = currentInputConnection
+                if (finalSpoken.isNotEmpty() && ic != null) {
+                    val needsLeadingSpace = ic.getTextBeforeCursor(1, 0)
+                        ?.firstOrNull()
+                        ?.let { !it.isWhitespace() } == true
+                    val formatted = if (needsLeadingSpace) " $finalSpoken " else "$finalSpoken "
+                    ic.commitText(formatted, 1)
+                    updateSuggestions()
+                } else {
+                    ic?.finishComposingText()
+                }
+                voicePartialTextState.value = ""
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partialMatches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val partial = partialMatches?.firstOrNull()?.trim().orEmpty()
+                if (partial.isNotEmpty()) {
+                    voicePartialTextState.value = partial
+                    val ic = currentInputConnection
+                    if (ic != null) {
+                        val needsLeadingSpace = ic.getTextBeforeCursor(1, 0)
+                            ?.firstOrNull()
+                            ?.let { !it.isWhitespace() } == true
+                        val composing = if (needsLeadingSpace) " $partial" else partial
+                        ic.setComposingText(composing, 1)
+                    }
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+
+        try {
+            recognizer.startListening(recognizerIntent)
+            isListeningState.value = true
+        } catch (e: Exception) {
+            isListeningState.value = false
+            voiceErrorState.value = e.localizedMessage ?: "Failed to start microphone."
+        }
+    }
+
+    private fun stopVoiceListening(commitPending: Boolean = true) {
+        try {
+            if (commitPending) {
+                currentInputConnection?.finishComposingText()
+            }
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        } finally {
+            speechRecognizer = null
+            isListeningState.value = false
+            voiceRmsState.floatValue = 0f
+        }
+    }
+
     private fun prepareTranslatePanel() {
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         targetLanguageState.value = apiKeyManager.getTargetLanguage()
@@ -165,7 +318,6 @@ class CleverKeyboardService : InputMethodService(),
         val sourceText = selected.ifBlank { before }.trim()
         translateSourcePreviewState.value = sourceText
 
-        // Automatically translate immediately if text is already present
         if (hasApiKeyState.value && sourceText.isNotBlank()) {
             executeTranslation(targetLanguageState.value)
         }
@@ -285,6 +437,13 @@ class CleverKeyboardService : InputMethodService(),
                     translatedResult = translatedOutputState.value,
                     isTranslating = isTranslatingState.value,
                     translateStatusMessage = translateStatusState.value,
+                    hasMicPermission = hasMicPermissionState.value,
+                    isVoiceListening = isListeningState.value,
+                    voiceRmsDb = voiceRmsState.floatValue,
+                    voicePartialText = voicePartialTextState.value,
+                    voiceErrorMessage = voiceErrorState.value,
+                    onStartVoice = ::startVoiceListening,
+                    onStopVoice = { stopVoiceListening(commitPending = true) },
                     onOpenTranslate = ::prepareTranslatePanel,
                     onLanguageSelected = { lang ->
                         targetLanguageState.value = lang
@@ -512,6 +671,7 @@ class CleverKeyboardService : InputMethodService(),
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         hasApiKeyState.value = apiKeyManager.hasApiKey()
+        hasMicPermissionState.value = checkMicPermission()
         if (!isBound) {
             bindAIEngineService()
         }
@@ -520,12 +680,14 @@ class CleverKeyboardService : InputMethodService(),
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        stopVoiceListening(commitPending = true)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopVoiceListening(commitPending = false)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         if (isBound) {
@@ -549,6 +711,13 @@ fun StyledKeyboardEngineUI(
     translatedResult: String,
     isTranslating: Boolean,
     translateStatusMessage: String?,
+    hasMicPermission: Boolean,
+    isVoiceListening: Boolean,
+    voiceRmsDb: Float,
+    voicePartialText: String,
+    voiceErrorMessage: String?,
+    onStartVoice: () -> Unit,
+    onStopVoice: () -> Unit,
     onOpenTranslate: () -> Unit,
     onLanguageSelected: (String) -> Unit,
     onTranslateClick: (String) -> Unit,
@@ -585,16 +754,19 @@ fun StyledKeyboardEngineUI(
         ) {
             BlueIconBadge("✨") {
                 isTrackpadActive = false
+                if (isVoiceListening) onStopVoice()
                 page = KeyboardPage.AI
             }
             BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
             BlueIconBadge("🤖") { onAITrigger("Answer or respond concisely to this:") }
             BlueIconBadge("📋") {
                 isTrackpadActive = false
+                if (isVoiceListening) onStopVoice()
                 page = KeyboardPage.CLIPBOARD
             }
             BlueIconBadge("文A") {
                 isTrackpadActive = false
+                if (isVoiceListening) onStopVoice()
                 onOpenTranslate()
                 page = KeyboardPage.TRANSLATE
             }
@@ -605,6 +777,7 @@ fun StyledKeyboardEngineUI(
 
             IconButton(onClick = {
                 isTrackpadActive = false
+                if (isVoiceListening) onStopVoice()
                 page = KeyboardPage.EMOJI
             }) {
                 Text("😀", fontSize = 20.sp)
@@ -612,8 +785,20 @@ fun StyledKeyboardEngineUI(
             IconButton(onClick = onOpenSettings) {
                 Text("•••", color = Color.White, fontSize = 16.sp)
             }
-            IconButton(onClick = { }) {
-                Icon(Icons.Default.Mic, contentDescription = "Voice", tint = Color(0xFF536DFE))
+            IconButton(onClick = {
+                isTrackpadActive = false
+                if (page == KeyboardPage.VOICE && isVoiceListening) {
+                    onStopVoice()
+                } else {
+                    page = KeyboardPage.VOICE
+                    onStartVoice()
+                }
+            }) {
+                Icon(
+                    imageVector = Icons.Default.Mic,
+                    contentDescription = "Voice",
+                    tint = if (isVoiceListening) Color(0xFFE53935) else Color(0xFF536DFE)
+                )
             }
         }
 
@@ -668,6 +853,23 @@ fun StyledKeyboardEngineUI(
                             },
                             onOpenSettings = onOpenSettings,
                             onBackToQwerty = { page = KeyboardPage.QWERTY }
+                        )
+                    }
+                    KeyboardPage.VOICE -> {
+                        VoiceInputDrawerLayout(
+                            hasMicPermission = hasMicPermission,
+                            isListening = isVoiceListening,
+                            rmsDb = voiceRmsDb,
+                            partialText = voicePartialText,
+                            errorMessage = voiceErrorMessage,
+                            onToggleListening = {
+                                if (isVoiceListening) onStopVoice() else onStartVoice()
+                            },
+                            onRequestPermission = onOpenSettings,
+                            onBackToQwerty = {
+                                onStopVoice()
+                                page = KeyboardPage.QWERTY
+                            }
                         )
                     }
                     KeyboardPage.QWERTY -> {
@@ -1015,7 +1217,7 @@ fun PrimarySymbolsLayout(
         Row(modifier = Modifier.fillMaxWidth()) {
             KeyTile(text = "ABC", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToQwerty() }
             KeyTile(text = ",", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(",") }
-            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onSwitchToSecondary() }
+            KeyTile(text = "_", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput("_") }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(3.5f),
@@ -1045,7 +1247,7 @@ fun SecondarySymbolsLayout(
 ) {
     val row1 = listOf("~", "`", "|", "•", "√", "π", "÷", "×", "¶", "Δ")
     val row2 = listOf("¥", "£", "€", "¢", "^", "°", "=", "{", "}", "\\")
-    val row3 = listOf("-", "©", "®", "™", "✓", "[", "]")
+    val row3 = listOf("_", "©", "®", "™", "✓", "[", "]")
 
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {

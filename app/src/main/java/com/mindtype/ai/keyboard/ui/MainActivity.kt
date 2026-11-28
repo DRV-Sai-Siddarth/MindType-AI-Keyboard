@@ -1,18 +1,23 @@
 package com.mindtype.ai.keyboard.ui
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
@@ -24,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.mindtype.ai.keyboard.ai.GroqApiKeyManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +65,21 @@ fun OnboardingScreen() {
     val apiKeyManager = remember { GroqApiKeyManager(context) }
     val coroutineScope = rememberCoroutineScope()
 
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+    }
+
     var apiKeyInput by remember { mutableStateOf(apiKeyManager.getApiKey().orEmpty()) }
     var availableModels by remember { mutableStateOf(GroqApiKeyManager.DEFAULT_AVAILABLE_MODELS) }
     var selectedModel by remember { mutableStateOf(apiKeyManager.getModel()) }
@@ -84,7 +105,7 @@ fun OnboardingScreen() {
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Enable the keyboard and configure your Groq API key to power AI writing tools.",
+            text = "Enable the keyboard, allow microphone access for voice typing, and add your Groq API key.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -115,9 +136,35 @@ fun OnboardingScreen() {
             Text("2. Select MindType as Active Input")
         }
 
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Step 3: Grant Microphone Permission for Speech-to-Text
+        OutlinedButton(
+            onClick = {
+                if (!hasMicPermission) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(
+                imageVector = Icons.Default.Mic,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                if (hasMicPermission) {
+                    "3. Microphone Permission Granted ✓"
+                } else {
+                    "3. Grant Microphone Permission (Voice Typing)"
+                }
+            )
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Step 3: Groq Cloud API Key Configuration Card
+        // Step 4: Groq Cloud API Key Configuration Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
@@ -139,7 +186,7 @@ fun OnboardingScreen() {
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "3. Groq API Configuration",
+                        text = "4. Groq API Configuration",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -323,7 +370,6 @@ private suspend fun verifyAndFetchGroqModels(
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
 
-        // 1. Query /v1/models to discover which chat models this free-tier key can access
         val modelsRequest = Request.Builder()
             .url("https://api.groq.com/openai/v1/models")
             .addHeader("Authorization", "Bearer $apiKey")
@@ -349,7 +395,6 @@ private suspend fun verifyAndFetchGroqModels(
                 val modelObj = dataArray.getJSONObject(i)
                 val id = modelObj.optString("id")
                 val active = modelObj.optBoolean("active", true)
-                // Filter out audio (whisper), TTS (orpheus), and guard models
                 val isNonChat = id.contains("whisper", ignoreCase = true) ||
                         id.contains("orpheus", ignoreCase = true) ||
                         id.contains("guard", ignoreCase = true) ||
@@ -367,7 +412,6 @@ private suspend fun verifyAndFetchGroqModels(
             else -> preferredModel
         }
 
-        // 2. Run a minimal completion test against the selected accessible model
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "user").put("content", "Reply with OK"))
         }
