@@ -62,6 +62,7 @@ import com.mindtype.ai.keyboard.suggestions.SuggestionType
 import com.mindtype.ai.keyboard.ui.AIDrawerLayout
 import com.mindtype.ai.keyboard.ui.GoogleEmojiPickerLayout
 import com.mindtype.ai.keyboard.ui.MainActivity
+import com.mindtype.ai.keyboard.ui.TranslateDrawerLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,7 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class ShiftState { LOWER, SHIFT_ONCE, CAPS_LOCK }
-enum class KeyboardPage { QWERTY, SYMBOLS_PRIMARY, SYMBOLS_SECONDARY, EMOJI, CLIPBOARD, AI }
+enum class KeyboardPage { QWERTY, SYMBOLS_PRIMARY, SYMBOLS_SECONDARY, EMOJI, CLIPBOARD, AI, TRANSLATE }
 
 class CleverKeyboardService : InputMethodService(),
     LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
@@ -85,6 +86,13 @@ class CleverKeyboardService : InputMethodService(),
     private val candidatesState = mutableStateOf<List<CandidateItem>>(emptyList())
     private val hasApiKeyState = mutableStateOf(false)
     private val aiStatusState = mutableStateOf<String?>(null)
+
+    // Translation panel state
+    private val targetLanguageState = mutableStateOf(GroqApiKeyManager.DEFAULT_TARGET_LANGUAGE)
+    private val translateSourcePreviewState = mutableStateOf("")
+    private val translatedOutputState = mutableStateOf("")
+    private val isTranslatingState = mutableStateOf(false)
+    private val translateStatusState = mutableStateOf<String?>(null)
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
@@ -115,6 +123,7 @@ class CleverKeyboardService : InputMethodService(),
 
         apiKeyManager = GroqApiKeyManager(applicationContext)
         hasApiKeyState.value = apiKeyManager.hasApiKey()
+        targetLanguageState.value = apiKeyManager.getTargetLanguage()
 
         clipboardHelper = ClipboardManagerHelper(this)
         clipboardHelper.startListening()
@@ -144,6 +153,107 @@ class CleverKeyboardService : InputMethodService(),
         startActivity(intent)
     }
 
+    private fun prepareTranslatePanel() {
+        hasApiKeyState.value = apiKeyManager.hasApiKey()
+        targetLanguageState.value = apiKeyManager.getTargetLanguage()
+        translatedOutputState.value = ""
+        translateStatusState.value = null
+
+        val ic = currentInputConnection
+        val selected = ic?.getSelectedText(0)?.toString().orEmpty()
+        val before = ic?.getTextBeforeCursor(500, 0)?.toString().orEmpty()
+        val sourceText = selected.ifBlank { before }.trim()
+        translateSourcePreviewState.value = sourceText
+
+        // Automatically translate immediately if text is already present
+        if (hasApiKeyState.value && sourceText.isNotBlank()) {
+            executeTranslation(targetLanguageState.value)
+        }
+    }
+
+    private fun executeTranslation(targetLanguage: String) {
+        hasApiKeyState.value = apiKeyManager.hasApiKey()
+        if (!hasApiKeyState.value) {
+            translateStatusState.value = "Set your Groq API key in MindType Settings first."
+            return
+        }
+
+        val ic = currentInputConnection ?: return
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        val before = ic.getTextBeforeCursor(500, 0)?.toString().orEmpty()
+        val textToTranslate = selected.ifBlank { before }.trim()
+        translateSourcePreviewState.value = textToTranslate
+
+        if (textToTranslate.isBlank()) {
+            translateStatusState.value = "Type or select text first."
+            return
+        }
+
+        val service = aiService
+        if (service == null) {
+            bindAIEngineService()
+            translateStatusState.value = "Connecting to AI service, tap Translate again..."
+            return
+        }
+
+        translatedOutputState.value = ""
+        translateStatusState.value = null
+        isTranslatingState.value = true
+
+        val mainHandler = Handler(Looper.getMainLooper())
+        val prompt = "Translate the following text naturally into $targetLanguage. Return ONLY the translated text:\n\n$textToTranslate"
+
+        try {
+            service.generateText(
+                prompt,
+                "",
+                true,
+                object : IAICallback.Stub() {
+                    override fun onTokenReceived(token: String) {
+                        mainHandler.post {
+                            translatedOutputState.value += token
+                        }
+                    }
+
+                    override fun onError(message: String) {
+                        mainHandler.post {
+                            isTranslatingState.value = false
+                            translateStatusState.value = message
+                        }
+                    }
+
+                    override fun onComplete() {
+                        mainHandler.post {
+                            isTranslatingState.value = false
+                        }
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            isTranslatingState.value = false
+            translateStatusState.value = e.localizedMessage ?: "Translation failed"
+        }
+    }
+
+    private fun applyTranslationToEditor(translatedText: String) {
+        val ic = currentInputConnection ?: return
+        val cleanOutput = translatedText.trim()
+        if (cleanOutput.isEmpty()) return
+
+        val selected = ic.getSelectedText(0)?.toString()
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText(cleanOutput, 1)
+        } else {
+            val before = ic.getTextBeforeCursor(500, 0)?.toString().orEmpty()
+            if (before.isNotEmpty()) {
+                ic.deleteSurroundingText(before.length, 0)
+            }
+            ic.commitText(cleanOutput, 1)
+        }
+        translatedOutputState.value = ""
+        updateSuggestions()
+    }
+
     override fun onCreateInputView(): View {
         val rootLayout = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -170,6 +280,18 @@ class CleverKeyboardService : InputMethodService(),
                     clipboardItems = clipboardItems,
                     hasApiKey = hasApiKeyState.value,
                     aiStatusMessage = aiStatusState.value,
+                    selectedLanguage = targetLanguageState.value,
+                    translateSourcePreview = translateSourcePreviewState.value,
+                    translatedResult = translatedOutputState.value,
+                    isTranslating = isTranslatingState.value,
+                    translateStatusMessage = translateStatusState.value,
+                    onOpenTranslate = ::prepareTranslatePanel,
+                    onLanguageSelected = { lang ->
+                        targetLanguageState.value = lang
+                        apiKeyManager.saveTargetLanguage(lang)
+                    },
+                    onTranslateClick = ::executeTranslation,
+                    onReplaceWithTranslation = ::applyTranslationToEditor,
                     onOpenSettings = ::openSettingsActivity,
                     onAITrigger = { prompt -> executeAITask(prompt) },
                     candidates = candidatesState.value,
@@ -357,7 +479,6 @@ class CleverKeyboardService : InputMethodService(),
                                 if (!selectedText.isNullOrEmpty()) {
                                     ic.commitText("", 1)
                                 } else {
-                                    // Replace the text before cursor that was processed
                                     ic.deleteSurroundingText(textBefore.length, 0)
                                 }
                                 firstToken = false
@@ -423,6 +544,15 @@ fun StyledKeyboardEngineUI(
     clipboardItems: List<ClipboardItem>,
     hasApiKey: Boolean,
     aiStatusMessage: String?,
+    selectedLanguage: String,
+    translateSourcePreview: String,
+    translatedResult: String,
+    isTranslating: Boolean,
+    translateStatusMessage: String?,
+    onOpenTranslate: () -> Unit,
+    onLanguageSelected: (String) -> Unit,
+    onTranslateClick: (String) -> Unit,
+    onReplaceWithTranslation: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onAITrigger: (String) -> Unit,
     onKeyPress: (String) -> Unit,
@@ -453,17 +583,30 @@ fun StyledKeyboardEngineUI(
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            BlueIconBadge("✨") { page = KeyboardPage.AI }
+            BlueIconBadge("✨") {
+                isTrackpadActive = false
+                page = KeyboardPage.AI
+            }
             BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
             BlueIconBadge("🤖") { onAITrigger("Answer or respond concisely to this:") }
-            BlueIconBadge("📋") { page = KeyboardPage.CLIPBOARD }
-            BlueIconBadge("文A") { onAITrigger("Translate the following text into clear, natural English:") }
+            BlueIconBadge("📋") {
+                isTrackpadActive = false
+                page = KeyboardPage.CLIPBOARD
+            }
+            BlueIconBadge("文A") {
+                isTrackpadActive = false
+                onOpenTranslate()
+                page = KeyboardPage.TRANSLATE
+            }
 
             Spacer(modifier = Modifier.width(8.dp))
             Text("|", color = Color(0xFF33333D), fontSize = 18.sp)
             Spacer(modifier = Modifier.width(8.dp))
 
-            IconButton(onClick = { page = KeyboardPage.EMOJI }) {
+            IconButton(onClick = {
+                isTrackpadActive = false
+                page = KeyboardPage.EMOJI
+            }) {
                 Text("😀", fontSize = 20.sp)
             }
             IconButton(onClick = onOpenSettings) {
@@ -509,6 +652,24 @@ fun StyledKeyboardEngineUI(
                             onBackToQwerty = { page = KeyboardPage.QWERTY }
                         )
                     }
+                    KeyboardPage.TRANSLATE -> {
+                        TranslateDrawerLayout(
+                            hasApiKey = hasApiKey,
+                            selectedLanguage = selectedLanguage,
+                            sourceTextPreview = translateSourcePreview,
+                            translatedResult = translatedResult,
+                            isTranslating = isTranslating,
+                            statusMessage = translateStatusMessage,
+                            onLanguageSelected = onLanguageSelected,
+                            onTranslateClick = onTranslateClick,
+                            onReplaceWithTranslation = { translated ->
+                                onReplaceWithTranslation(translated)
+                                page = KeyboardPage.QWERTY
+                            },
+                            onOpenSettings = onOpenSettings,
+                            onBackToQwerty = { page = KeyboardPage.QWERTY }
+                        )
+                    }
                     KeyboardPage.QWERTY -> {
                         QwertyLayout(
                             shiftState = shiftState,
@@ -530,7 +691,10 @@ fun StyledKeyboardEngineUI(
                             },
                             onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
-                            onModeToggle = { page = KeyboardPage.SYMBOLS_PRIMARY },
+                            onModeToggle = {
+                                isTrackpadActive = false
+                                page = KeyboardPage.SYMBOLS_PRIMARY
+                            },
                             onEnter = onEnter,
                             onTrackpadStateChange = { active -> isTrackpadActive = active },
                             onCursorMove = onCursorMove
@@ -541,8 +705,14 @@ fun StyledKeyboardEngineUI(
                             onKeyInput = { char -> onKeyPress(char) },
                             onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
-                            onSwitchToQwerty = { page = KeyboardPage.QWERTY },
-                            onSwitchToSecondary = { page = KeyboardPage.SYMBOLS_SECONDARY },
+                            onSwitchToQwerty = {
+                                isTrackpadActive = false
+                                page = KeyboardPage.QWERTY
+                            },
+                            onSwitchToSecondary = {
+                                isTrackpadActive = false
+                                page = KeyboardPage.SYMBOLS_SECONDARY
+                            },
                             onEnter = onEnter,
                             onTrackpadStateChange = { active -> isTrackpadActive = active },
                             onCursorMove = onCursorMove
@@ -553,8 +723,14 @@ fun StyledKeyboardEngineUI(
                             onKeyInput = { char -> onKeyPress(char) },
                             onBackspace = onBackspace,
                             onDeleteWord = onDeleteWord,
-                            onSwitchToQwerty = { page = KeyboardPage.QWERTY },
-                            onSwitchToPrimary = { page = KeyboardPage.SYMBOLS_PRIMARY },
+                            onSwitchToQwerty = {
+                                isTrackpadActive = false
+                                page = KeyboardPage.QWERTY
+                            },
+                            onSwitchToPrimary = {
+                                isTrackpadActive = false
+                                page = KeyboardPage.SYMBOLS_PRIMARY
+                            },
                             onEnter = onEnter,
                             onTrackpadStateChange = { active -> isTrackpadActive = active },
                             onCursorMove = onCursorMove
@@ -787,6 +963,7 @@ fun QwertyLayout(
                 label = "English (United States)",
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
+                onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
@@ -845,6 +1022,7 @@ fun PrimarySymbolsLayout(
                 label = "",
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
+                onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
@@ -903,6 +1081,7 @@ fun SecondarySymbolsLayout(
                 label = "",
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
+                onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
@@ -954,9 +1133,10 @@ fun SpacebarTrackpadKey(
     label: String,
     onSpaceClick: () -> Unit,
     onTrackpadActivate: () -> Unit,
+    onTrackpadDeactivate: () -> Unit,
     onCursorMove: (Int) -> Unit
 ) {
-    var isLongPressing by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -967,11 +1147,18 @@ fun SpacebarTrackpadKey(
                 var totalDragX = 0f
                 detectDragGestures(
                     onDragStart = {
-                        isLongPressing = true
+                        isDragging = true
+                        totalDragX = 0f
                         onTrackpadActivate()
                     },
-                    onDragEnd = { isLongPressing = false },
-                    onDragCancel = { isLongPressing = false }
+                    onDragEnd = {
+                        isDragging = false
+                        onTrackpadDeactivate()
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        onTrackpadDeactivate()
+                    }
                 ) { change, dragAmount ->
                     change.consume()
                     totalDragX += dragAmount.x
@@ -985,7 +1172,7 @@ fun SpacebarTrackpadKey(
                 }
             }
             .clickable {
-                if (!isLongPressing) onSpaceClick()
+                if (!isDragging) onSpaceClick()
             },
         contentAlignment = Alignment.Center
     ) {
