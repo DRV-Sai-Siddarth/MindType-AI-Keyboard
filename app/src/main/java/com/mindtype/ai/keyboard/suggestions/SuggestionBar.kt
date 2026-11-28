@@ -6,12 +6,12 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -19,44 +19,78 @@ import androidx.compose.ui.unit.sp
 fun SuggestionBar(
     candidates: List<CandidateItem>,
     onCandidateSelected: (CandidateItem) -> Unit,
+    containerColor: Color = Color(0xFF000000),
+    chipColor: Color = Color(0xFF1E1E24),
+    textColor: Color = Color.White,
     modifier: Modifier = Modifier
 ) {
-    // Fixed height container prevents UI layout jumps when empty
-    Box(
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .background(Color(0xFF1B1C1E)),
-        contentAlignment = Alignment.CenterStart
+            .height(38.dp)
+            .background(containerColor)
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (candidates.isNotEmpty()) {
+        if (candidates.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Type to see word & emoji suggestions",
+                    color = textColor.copy(alpha = 0.5f),
+                    fontSize = 11.sp
+                )
+            }
+        } else {
             LazyRow(
                 modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(candidates) { candidate ->
-                    val chipColor = when (candidate.type) {
-                        SuggestionType.EMOJI -> Color(0xFF2C2D30)
-                        SuggestionType.NEXT_WORD_PREDICTION -> Color(0xFF3B4861)
-                        SuggestionType.WORD_COMPLETION -> Color(0xFF28354A)
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = chipColor,
-                        modifier = Modifier.clickable { onCandidateSelected(candidate) }
-                    ) {
-                        Text(
-                            text = candidate.text,
-                            color = Color.White,
-                            fontSize = if (candidate.type == SuggestionType.EMOJI) 18.sp else 14.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
+                items(
+                    items = candidates,
+                    key = { "${it.type.name}_${it.text}" }
+                ) { candidate ->
+                    CandidateChip(
+                        candidate = candidate,
+                        chipColor = chipColor,
+                        textColor = textColor,
+                        onClick = { onCandidateSelected(candidate) }
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CandidateChip(
+    candidate: CandidateItem,
+    chipColor: Color,
+    textColor: Color,
+    onClick: () -> Unit
+) {
+    val isEmoji = candidate.type == SuggestionType.EMOJI
+
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .background(chipColor, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = if (isEmoji) 10.dp else 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = candidate.text,
+            color = textColor,
+            fontSize = if (isEmoji) 17.sp else 13.sp,
+            fontWeight = if (candidate.type == SuggestionType.WORD_COMPLETION) {
+                FontWeight.SemiBold
+            } else {
+                FontWeight.Normal
+            }
+        )
     }
 }

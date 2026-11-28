@@ -6,11 +6,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -20,6 +26,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -38,7 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -77,6 +86,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 
 enum class ShiftState { LOWER, SHIFT_ONCE, CAPS_LOCK }
@@ -90,6 +100,7 @@ class CleverKeyboardService : InputMethodService(),
     private lateinit var clipboardHelper: ClipboardManagerHelper
     private lateinit var suggestionPipeline: SuggestionPipeline
     private lateinit var apiKeyManager: GroqApiKeyManager
+    private lateinit var settingsManager: KeyboardSettingsManager
 
     private val keyboardScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val candidatesState = mutableStateOf<List<CandidateItem>>(emptyList())
@@ -139,6 +150,7 @@ class CleverKeyboardService : InputMethodService(),
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
         apiKeyManager = GroqApiKeyManager(applicationContext)
+        settingsManager = KeyboardSettingsManager(applicationContext)
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         targetLanguageState.value = apiKeyManager.getTargetLanguage()
         hasMicPermissionState.value = checkMicPermission()
@@ -160,6 +172,41 @@ class CleverKeyboardService : InputMethodService(),
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun performKeyFeedback(isDeleteOrSpace: Boolean = false) {
+        val currentSettings = settingsManager.getSettings()
+
+        if (currentSettings.soundEnabled) {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val soundType = if (isDeleteOrSpace) {
+                AudioManager.FX_KEYPRESS_SPACEBAR
+            } else {
+                AudioManager.FX_KEYPRESS_STANDARD
+            }
+            audioManager?.playSoundEffect(soundType, -1f)
+        }
+
+        if (currentSettings.vibrateEnabled) {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                manager?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+
+            if (vibrator?.hasVibrator() == true) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                        VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(18L)
+                }
+            }
+        }
     }
 
     private fun bindAIEngineService() {
@@ -427,8 +474,10 @@ class CleverKeyboardService : InputMethodService(),
             setContent {
                 val db = remember { AppDatabase.getDatabase(this@CleverKeyboardService) }
                 val clipboardItems by db.clipboardDao().getAllItems().collectAsState(initial = emptyList())
+                val keyboardSettings by settingsManager.settingsFlow.collectAsState()
 
                 StyledKeyboardEngineUI(
+                    keyboardSettings = keyboardSettings,
                     clipboardItems = clipboardItems,
                     hasApiKey = hasApiKeyState.value,
                     aiStatusMessage = aiStatusState.value,
@@ -456,10 +505,22 @@ class CleverKeyboardService : InputMethodService(),
                     candidates = candidatesState.value,
                     onKeyPress = ::commitKey,
                     onCandidateSelected = ::handleCandidateClick,
-                    onBackspace = { handleSingleBackspace(); updateSuggestions() },
-                    onDeleteWord = { handleDeleteWordByWord(); updateSuggestions() },
+                    onBackspace = {
+                        performKeyFeedback(isDeleteOrSpace = true)
+                        handleSingleBackspace()
+                        updateSuggestions()
+                    },
+                    onDeleteWord = {
+                        performKeyFeedback(isDeleteOrSpace = true)
+                        handleDeleteWordByWord()
+                        updateSuggestions()
+                    },
                     onCursorMove = { steps -> moveCursorByOffset(steps) },
-                    onEnter = { handleEnterAction(); updateSuggestions() }
+                    onEnter = {
+                        performKeyFeedback(isDeleteOrSpace = true)
+                        handleEnterAction()
+                        updateSuggestions()
+                    }
                 )
             }
         }
@@ -491,6 +552,7 @@ class CleverKeyboardService : InputMethodService(),
     }
 
     private fun handleCandidateClick(candidate: CandidateItem) {
+        performKeyFeedback(isDeleteOrSpace = false)
         val ic = currentInputConnection ?: return
         val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
 
@@ -562,6 +624,10 @@ class CleverKeyboardService : InputMethodService(),
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo
 
+        if (settingsManager.getSettings().autoCorrectEnabled) {
+            applyAutoCorrectIfAvailable(trailingChar = null)
+        }
+
         if (info != null && info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0) {
             when (val action = info.imeOptions and EditorInfo.IME_MASK_ACTION) {
                 EditorInfo.IME_ACTION_GO,
@@ -577,10 +643,50 @@ class CleverKeyboardService : InputMethodService(),
         ic.commitText("\n", 1)
     }
 
+    private fun applyAutoCorrectIfAvailable(trailingChar: String?): Boolean {
+        val ic = currentInputConnection ?: return false
+        val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+        if (textBeforeCursor.isEmpty() || textBeforeCursor.last().isWhitespace()) return false
+
+        val tokens = textBeforeCursor.split(Regex("\\s+"))
+        val currentToken = tokens.lastOrNull().orEmpty()
+        if (currentToken.length < 2) return false
+
+        val topCompletion = candidatesState.value.firstOrNull {
+            it.type == SuggestionType.WORD_COMPLETION
+        } ?: return false
+
+        val replacement = if (currentToken.all { it.isUpperCase() }) {
+            topCompletion.text.uppercase()
+        } else if (currentToken.first().isUpperCase()) {
+            topCompletion.text.replaceFirstChar { it.uppercase() }
+        } else {
+            topCompletion.text
+        }
+
+        if (replacement == currentToken) return false
+
+        ic.deleteSurroundingText(currentToken.length, 0)
+        val suffix = trailingChar.orEmpty()
+        ic.commitText("$replacement$suffix", 1)
+
+        val prevWord = tokens.getOrNull(tokens.size - 2)
+        suggestionPipeline.learn(prevWord, replacement)
+        return true
+    }
+
     private fun commitKey(text: String) {
+        performKeyFeedback(isDeleteOrSpace = (text == " "))
         val ic = currentInputConnection ?: return
 
         if (text == " ") {
+            if (settingsManager.getSettings().autoCorrectEnabled &&
+                applyAutoCorrectIfAvailable(trailingChar = " ")
+            ) {
+                updateSuggestions()
+                return
+            }
+
             val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty().trim()
             val tokens = textBeforeCursor.split(Regex("\\s+"))
             if (tokens.isNotEmpty()) {
@@ -703,6 +809,7 @@ class CleverKeyboardService : InputMethodService(),
 
 @Composable
 fun StyledKeyboardEngineUI(
+    keyboardSettings: KeyboardSettings,
     clipboardItems: List<ClipboardItem>,
     hasApiKey: Boolean,
     aiStatusMessage: String?,
@@ -737,242 +844,294 @@ fun StyledKeyboardEngineUI(
     var lastShiftTapTime by remember { mutableLongStateOf(0L) }
     var isTrackpadActive by remember { mutableStateOf(false) }
 
-    Column(
+    val isImageMode = keyboardSettings.isImageMode
+    val bgColor = if (isImageMode) Color.Transparent else Color(keyboardSettings.backgroundColor)
+    val keyColor = if (isImageMode) Color.Transparent else Color(keyboardSettings.keyColor)
+    val specialKeyColor = if (isImageMode) Color.Transparent else Color(keyboardSettings.specialKeyColor)
+    val letterColor = Color(keyboardSettings.letterColor)
+
+    val suggestionBarBgColor = if (isImageMode) Color.Transparent else bgColor
+    val suggestionChipBgColor = if (isImageMode) Color.Transparent else keyColor
+
+    val bgBitmap = remember(
+        keyboardSettings.backgroundImagePath,
+        keyboardSettings.backgroundImageTimestamp
+    ) {
+        val path = keyboardSettings.backgroundImagePath
+        if (path != null && File(path).exists()) {
+            BitmapFactory.decodeFile(path)?.asImageBitmap()
+        } else {
+            null
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF000000))
-            .padding(vertical = 4.dp, horizontal = 2.dp)
+            .background(if (isImageMode && bgBitmap != null) Color.Black else Color(keyboardSettings.backgroundColor))
     ) {
-        // ROW 1: Blue Icon AI Toolbar
-        Row(
+        if (isImageMode && bgBitmap != null) {
+            Image(
+                bitmap = bgBitmap,
+                contentDescription = "Keyboard Background",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize()
+            )
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Color.Black.copy(alpha = keyboardSettings.backgroundOverlayAlpha))
+            )
+        }
+
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(vertical = 4.dp, horizontal = 2.dp)
         ) {
-            BlueIconBadge("✨") {
-                isTrackpadActive = false
-                if (isVoiceListening) onStopVoice()
-                page = KeyboardPage.AI
-            }
-            BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
-            BlueIconBadge("🤖") { onAITrigger("Answer or respond concisely to this:") }
-            BlueIconBadge("📋") {
-                isTrackpadActive = false
-                if (isVoiceListening) onStopVoice()
-                page = KeyboardPage.CLIPBOARD
-            }
-            BlueIconBadge("文A") {
-                isTrackpadActive = false
-                if (isVoiceListening) onStopVoice()
-                onOpenTranslate()
-                page = KeyboardPage.TRANSLATE
-            }
-
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("|", color = Color(0xFF33333D), fontSize = 18.sp)
-            Spacer(modifier = Modifier.width(8.dp))
-
-            IconButton(onClick = {
-                isTrackpadActive = false
-                if (isVoiceListening) onStopVoice()
-                page = KeyboardPage.EMOJI
-            }) {
-                Text("😀", fontSize = 20.sp)
-            }
-            IconButton(onClick = onOpenSettings) {
-                Text("•••", color = Color.White, fontSize = 16.sp)
-            }
-            IconButton(onClick = {
-                isTrackpadActive = false
-                if (page == KeyboardPage.VOICE && isVoiceListening) {
-                    onStopVoice()
-                } else {
-                    page = KeyboardPage.VOICE
-                    onStartVoice()
+            // ROW 1: Blue Icon AI Toolbar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BlueIconBadge("✨") {
+                    isTrackpadActive = false
+                    if (isVoiceListening) onStopVoice()
+                    page = KeyboardPage.AI
                 }
-            }) {
-                Icon(
-                    imageVector = Icons.Default.Mic,
-                    contentDescription = "Voice",
-                    tint = if (isVoiceListening) Color(0xFFE53935) else Color(0xFF536DFE)
-                )
+                BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
+                BlueIconBadge("🤖") { onAITrigger("Answer or respond concisely to this:") }
+                BlueIconBadge("📋") {
+                    isTrackpadActive = false
+                    if (isVoiceListening) onStopVoice()
+                    page = KeyboardPage.CLIPBOARD
+                }
+                BlueIconBadge("文A") {
+                    isTrackpadActive = false
+                    if (isVoiceListening) onStopVoice()
+                    onOpenTranslate()
+                    page = KeyboardPage.TRANSLATE
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("|", color = letterColor.copy(alpha = 0.35f), fontSize = 18.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+
+                IconButton(onClick = {
+                    isTrackpadActive = false
+                    if (isVoiceListening) onStopVoice()
+                    page = KeyboardPage.EMOJI
+                }) {
+                    Text("😀", fontSize = 20.sp)
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Text("•••", color = letterColor, fontSize = 16.sp)
+                }
+                IconButton(onClick = {
+                    isTrackpadActive = false
+                    if (page == KeyboardPage.VOICE && isVoiceListening) {
+                        onStopVoice()
+                    } else {
+                        page = KeyboardPage.VOICE
+                        onStartVoice()
+                    }
+                }) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "Voice",
+                        tint = if (isVoiceListening) Color(0xFFE53935) else Color(0xFF536DFE)
+                    )
+                }
             }
-        }
 
-        // ROW 2: Fixed Suggestion Bar (Only visible on typing panels)
-        val isTypingPage = page == KeyboardPage.QWERTY ||
-                page == KeyboardPage.SYMBOLS_PRIMARY ||
-                page == KeyboardPage.SYMBOLS_SECONDARY
+            // ROW 2: Fixed Suggestion Bar (Themed or Transparent in Image Mode)
+            val isTypingPage = page == KeyboardPage.QWERTY ||
+                    page == KeyboardPage.SYMBOLS_PRIMARY ||
+                    page == KeyboardPage.SYMBOLS_SECONDARY
 
-        if (isTypingPage) {
-            SuggestionBar(
-                candidates = candidates,
-                onCandidateSelected = onCandidateSelected
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-        }
+            if (isTypingPage) {
+                SuggestionBar(
+                    candidates = candidates,
+                    onCandidateSelected = onCandidateSelected,
+                    containerColor = suggestionBarBgColor,
+                    chipColor = suggestionChipBgColor,
+                    textColor = letterColor
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+            }
 
-        // ROW 3: Interactive Layout Area
-        Box(modifier = Modifier.fillMaxWidth()) {
-            val keyAlpha = if (isTrackpadActive) 0.15f else 1.0f
+            // ROW 3: Interactive Layout Area
+            Box(modifier = Modifier.fillMaxWidth()) {
+                val keyAlpha = if (isTrackpadActive) 0.15f else 1.0f
 
-            Column(modifier = Modifier.alpha(keyAlpha)) {
-                when (page) {
-                    KeyboardPage.AI -> {
-                        AIDrawerLayout(
-                            hasApiKey = hasApiKey,
-                            aiStatusMessage = aiStatusMessage,
-                            onOpenSettings = onOpenSettings,
-                            onPromptSelect = { promptPrefix ->
-                                onAITrigger(promptPrefix)
-                                page = KeyboardPage.QWERTY
-                            },
-                            onCustomPromptSubmit = { customPrompt ->
-                                onAITrigger(customPrompt)
-                                page = KeyboardPage.QWERTY
-                            },
-                            onBackToQwerty = { page = KeyboardPage.QWERTY }
-                        )
-                    }
-                    KeyboardPage.TRANSLATE -> {
-                        TranslateDrawerLayout(
-                            hasApiKey = hasApiKey,
-                            selectedLanguage = selectedLanguage,
-                            sourceTextPreview = translateSourcePreview,
-                            translatedResult = translatedResult,
-                            isTranslating = isTranslating,
-                            statusMessage = translateStatusMessage,
-                            onLanguageSelected = onLanguageSelected,
-                            onTranslateClick = onTranslateClick,
-                            onReplaceWithTranslation = { translated ->
-                                onReplaceWithTranslation(translated)
-                                page = KeyboardPage.QWERTY
-                            },
-                            onOpenSettings = onOpenSettings,
-                            onBackToQwerty = { page = KeyboardPage.QWERTY }
-                        )
-                    }
-                    KeyboardPage.VOICE -> {
-                        VoiceInputDrawerLayout(
-                            hasMicPermission = hasMicPermission,
-                            isListening = isVoiceListening,
-                            rmsDb = voiceRmsDb,
-                            partialText = voicePartialText,
-                            errorMessage = voiceErrorMessage,
-                            onToggleListening = {
-                                if (isVoiceListening) onStopVoice() else onStartVoice()
-                            },
-                            onRequestPermission = onOpenSettings,
-                            onBackToQwerty = {
-                                onStopVoice()
-                                page = KeyboardPage.QWERTY
-                            }
-                        )
-                    }
-                    KeyboardPage.QWERTY -> {
-                        QwertyLayout(
-                            shiftState = shiftState,
-                            onKeyInput = { char ->
-                                onKeyPress(char)
-                                if (shiftState == ShiftState.SHIFT_ONCE) shiftState = ShiftState.LOWER
-                            },
-                            onShiftClick = {
-                                val currentTime = System.currentTimeMillis()
-                                shiftState = if (currentTime - lastShiftTapTime < 300) {
-                                    ShiftState.CAPS_LOCK
-                                } else {
-                                    when (shiftState) {
-                                        ShiftState.LOWER -> ShiftState.SHIFT_ONCE
-                                        ShiftState.SHIFT_ONCE, ShiftState.CAPS_LOCK -> ShiftState.LOWER
+                Column(modifier = Modifier.alpha(keyAlpha)) {
+                    when (page) {
+                        KeyboardPage.AI -> {
+                            AIDrawerLayout(
+                                hasApiKey = hasApiKey,
+                                aiStatusMessage = aiStatusMessage,
+                                onOpenSettings = onOpenSettings,
+                                onPromptSelect = { promptPrefix ->
+                                    onAITrigger(promptPrefix)
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onCustomPromptSubmit = { customPrompt ->
+                                    onAITrigger(customPrompt)
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onBackToQwerty = { page = KeyboardPage.QWERTY }
+                            )
+                        }
+                        KeyboardPage.TRANSLATE -> {
+                            TranslateDrawerLayout(
+                                hasApiKey = hasApiKey,
+                                selectedLanguage = selectedLanguage,
+                                sourceTextPreview = translateSourcePreview,
+                                translatedResult = translatedResult,
+                                isTranslating = isTranslating,
+                                statusMessage = translateStatusMessage,
+                                onLanguageSelected = onLanguageSelected,
+                                onTranslateClick = onTranslateClick,
+                                onReplaceWithTranslation = { translated ->
+                                    onReplaceWithTranslation(translated)
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onOpenSettings = onOpenSettings,
+                                onBackToQwerty = { page = KeyboardPage.QWERTY }
+                            )
+                        }
+                        KeyboardPage.VOICE -> {
+                            VoiceInputDrawerLayout(
+                                hasMicPermission = hasMicPermission,
+                                isListening = isVoiceListening,
+                                rmsDb = voiceRmsDb,
+                                partialText = voicePartialText,
+                                errorMessage = voiceErrorMessage,
+                                onToggleListening = {
+                                    if (isVoiceListening) onStopVoice() else onStartVoice()
+                                },
+                                onRequestPermission = onOpenSettings,
+                                onBackToQwerty = {
+                                    onStopVoice()
+                                    page = KeyboardPage.QWERTY
+                                }
+                            )
+                        }
+                        KeyboardPage.QWERTY -> {
+                            QwertyLayout(
+                                shiftState = shiftState,
+                                keyColor = keyColor,
+                                specialKeyColor = specialKeyColor,
+                                letterColor = letterColor,
+                                onKeyInput = { char ->
+                                    onKeyPress(char)
+                                    if (shiftState == ShiftState.SHIFT_ONCE) shiftState = ShiftState.LOWER
+                                },
+                                onShiftClick = {
+                                    val currentTime = System.currentTimeMillis()
+                                    shiftState = if (currentTime - lastShiftTapTime < 300) {
+                                        ShiftState.CAPS_LOCK
+                                    } else {
+                                        when (shiftState) {
+                                            ShiftState.LOWER -> ShiftState.SHIFT_ONCE
+                                            ShiftState.SHIFT_ONCE, ShiftState.CAPS_LOCK -> ShiftState.LOWER
+                                        }
                                     }
-                                }
-                                lastShiftTapTime = currentTime
-                            },
-                            onBackspace = onBackspace,
-                            onDeleteWord = onDeleteWord,
-                            onModeToggle = {
-                                isTrackpadActive = false
-                                page = KeyboardPage.SYMBOLS_PRIMARY
-                            },
-                            onEnter = onEnter,
-                            onTrackpadStateChange = { active -> isTrackpadActive = active },
-                            onCursorMove = onCursorMove
-                        )
-                    }
-                    KeyboardPage.SYMBOLS_PRIMARY -> {
-                        PrimarySymbolsLayout(
-                            onKeyInput = { char -> onKeyPress(char) },
-                            onBackspace = onBackspace,
-                            onDeleteWord = onDeleteWord,
-                            onSwitchToQwerty = {
-                                isTrackpadActive = false
-                                page = KeyboardPage.QWERTY
-                            },
-                            onSwitchToSecondary = {
-                                isTrackpadActive = false
-                                page = KeyboardPage.SYMBOLS_SECONDARY
-                            },
-                            onEnter = onEnter,
-                            onTrackpadStateChange = { active -> isTrackpadActive = active },
-                            onCursorMove = onCursorMove
-                        )
-                    }
-                    KeyboardPage.SYMBOLS_SECONDARY -> {
-                        SecondarySymbolsLayout(
-                            onKeyInput = { char -> onKeyPress(char) },
-                            onBackspace = onBackspace,
-                            onDeleteWord = onDeleteWord,
-                            onSwitchToQwerty = {
-                                isTrackpadActive = false
-                                page = KeyboardPage.QWERTY
-                            },
-                            onSwitchToPrimary = {
-                                isTrackpadActive = false
-                                page = KeyboardPage.SYMBOLS_PRIMARY
-                            },
-                            onEnter = onEnter,
-                            onTrackpadStateChange = { active -> isTrackpadActive = active },
-                            onCursorMove = onCursorMove
-                        )
-                    }
-                    KeyboardPage.EMOJI -> {
-                        GoogleEmojiPickerLayout(
-                            onEmojiClick = { emoji -> onKeyPress(emoji) },
-                            onBackToQwerty = { page = KeyboardPage.QWERTY }
-                        )
-                    }
-                    KeyboardPage.CLIPBOARD -> {
-                        val coroutineScope = rememberCoroutineScope()
-                        val context = LocalContext.current
-                        val db = remember(context) { AppDatabase.getDatabase(context) }
-                        val dao = remember(db) { db.clipboardDao() }
+                                    lastShiftTapTime = currentTime
+                                },
+                                onBackspace = onBackspace,
+                                onDeleteWord = onDeleteWord,
+                                onModeToggle = {
+                                    isTrackpadActive = false
+                                    page = KeyboardPage.SYMBOLS_PRIMARY
+                                },
+                                onEnter = onEnter,
+                                onTrackpadStateChange = { active -> isTrackpadActive = active },
+                                onCursorMove = onCursorMove
+                            )
+                        }
+                        KeyboardPage.SYMBOLS_PRIMARY -> {
+                            PrimarySymbolsLayout(
+                                keyColor = keyColor,
+                                specialKeyColor = specialKeyColor,
+                                letterColor = letterColor,
+                                onKeyInput = { char -> onKeyPress(char) },
+                                onBackspace = onBackspace,
+                                onDeleteWord = onDeleteWord,
+                                onSwitchToQwerty = {
+                                    isTrackpadActive = false
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onSwitchToSecondary = {
+                                    isTrackpadActive = false
+                                    page = KeyboardPage.SYMBOLS_SECONDARY
+                                },
+                                onEnter = onEnter,
+                                onTrackpadStateChange = { active -> isTrackpadActive = active },
+                                onCursorMove = onCursorMove
+                            )
+                        }
+                        KeyboardPage.SYMBOLS_SECONDARY -> {
+                            SecondarySymbolsLayout(
+                                keyColor = keyColor,
+                                specialKeyColor = specialKeyColor,
+                                letterColor = letterColor,
+                                onKeyInput = { char -> onKeyPress(char) },
+                                onBackspace = onBackspace,
+                                onDeleteWord = onDeleteWord,
+                                onSwitchToQwerty = {
+                                    isTrackpadActive = false
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onSwitchToPrimary = {
+                                    isTrackpadActive = false
+                                    page = KeyboardPage.SYMBOLS_PRIMARY
+                                },
+                                onEnter = onEnter,
+                                onTrackpadStateChange = { active -> isTrackpadActive = active },
+                                onCursorMove = onCursorMove
+                            )
+                        }
+                        KeyboardPage.EMOJI -> {
+                            GoogleEmojiPickerLayout(
+                                onEmojiClick = { emoji -> onKeyPress(emoji) },
+                                onBackToQwerty = { page = KeyboardPage.QWERTY }
+                            )
+                        }
+                        KeyboardPage.CLIPBOARD -> {
+                            val coroutineScope = rememberCoroutineScope()
+                            val context = LocalContext.current
+                            val db = remember(context) { AppDatabase.getDatabase(context) }
+                            val dao = remember(db) { db.clipboardDao() }
 
-                        ClipboardDrawerLayout(
-                            items = clipboardItems,
-                            onItemClick = { text ->
-                                onKeyPress(text)
-                                page = KeyboardPage.QWERTY
-                            },
-                            onTogglePin = { item ->
-                                coroutineScope.launch(Dispatchers.IO) {
-                                    dao.updateItem(item.copy(isPinned = !item.isPinned))
-                                }
-                            },
-                            onDeleteItem = { item ->
-                                coroutineScope.launch(Dispatchers.IO) {
-                                    dao.deleteItem(item)
-                                }
-                            },
-                            onClearAllUnpinned = {
-                                coroutineScope.launch(Dispatchers.IO) {
-                                    dao.clearUnpinned()
-                                }
-                            },
-                            onBackToQwerty = { page = KeyboardPage.QWERTY }
-                        )
+                            ClipboardDrawerLayout(
+                                items = clipboardItems,
+                                onItemClick = { text ->
+                                    onKeyPress(text)
+                                    page = KeyboardPage.QWERTY
+                                },
+                                onTogglePin = { item ->
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        dao.updateItem(item.copy(isPinned = !item.isPinned))
+                                    }
+                                },
+                                onDeleteItem = { item ->
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        dao.deleteItem(item)
+                                    }
+                                },
+                                onClearAllUnpinned = {
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        dao.clearUnpinned()
+                                    }
+                                },
+                                onBackToQwerty = { page = KeyboardPage.QWERTY }
+                            )
+                        }
                     }
                 }
             }
@@ -1090,6 +1249,9 @@ fun ClipboardDrawerLayout(
 @Composable
 fun QwertyLayout(
     shiftState: ShiftState,
+    keyColor: Color,
+    specialKeyColor: Color,
+    letterColor: Color,
     onKeyInput: (String) -> Unit,
     onShiftClick: () -> Unit,
     onBackspace: () -> Unit,
@@ -1107,13 +1269,25 @@ fun QwertyLayout(
 
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            numberRow.forEach { num -> KeyTile(text = num, modifier = Modifier.weight(1f)) { onKeyInput(num) } }
+            numberRow.forEach { num ->
+                KeyTile(
+                    text = num,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(num) }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
             row1.forEach { key ->
-                KeyTile(text = if (isUppercase) key else key.lowercase(), modifier = Modifier.weight(1f)) {
+                KeyTile(
+                    text = if (isUppercase) key else key.lowercase(),
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) {
                     onKeyInput(if (isUppercase) key else key.lowercase())
                 }
             }
@@ -1123,7 +1297,12 @@ fun QwertyLayout(
         Row(modifier = Modifier.fillMaxWidth()) {
             Spacer(modifier = Modifier.weight(0.5f))
             row2.forEach { key ->
-                KeyTile(text = if (isUppercase) key else key.lowercase(), modifier = Modifier.weight(1f)) {
+                KeyTile(
+                    text = if (isUppercase) key else key.lowercase(),
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) {
                     onKeyInput(if (isUppercase) key else key.lowercase())
                 }
             }
@@ -1139,17 +1318,25 @@ fun QwertyLayout(
                     ShiftState.CAPS_LOCK -> "⇪"
                 },
                 modifier = Modifier.weight(1.5f),
-                containerColor = Color(0xFF26262E)
+                containerColor = specialKeyColor,
+                contentColor = letterColor
             ) { onShiftClick() }
 
             row3.forEach { key ->
-                KeyTile(text = if (isUppercase) key else key.lowercase(), modifier = Modifier.weight(1f)) {
+                KeyTile(
+                    text = if (isUppercase) key else key.lowercase(),
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) {
                     onKeyInput(if (isUppercase) key else key.lowercase())
                 }
             }
 
             RepeatingDeleteKey(
                 modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor,
                 onClick = onBackspace,
                 onLongPressRepeat = onDeleteWord
             )
@@ -1157,26 +1344,51 @@ fun QwertyLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            KeyTile(text = "?123", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onModeToggle() }
-            KeyTile(text = ",", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(",") }
+            KeyTile(
+                text = "?123",
+                modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onModeToggle() }
+            KeyTile(
+                text = ",",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput(",") }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(4.5f),
                 label = "English (United States)",
+                containerColor = keyColor,
+                labelColor = letterColor.copy(alpha = 0.65f),
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
                 onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
-            KeyTile(text = ".", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(".") }
-            KeyTile(text = "↵", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF536DFE)) { onEnter() }
+            KeyTile(
+                text = ".",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput(".") }
+            KeyTile(
+                text = "↵",
+                modifier = Modifier.weight(1.5f),
+                containerColor = if (keyColor == Color.Transparent) Color.Transparent else Color(0xFF536DFE),
+                contentColor = if (keyColor == Color.Transparent) letterColor else Color.White
+            ) { onEnter() }
         }
     }
 }
 
 @Composable
 fun PrimarySymbolsLayout(
+    keyColor: Color,
+    specialKeyColor: Color,
+    letterColor: Color,
     onKeyInput: (String) -> Unit,
     onBackspace: () -> Unit,
     onDeleteWord: () -> Unit,
@@ -1192,22 +1404,50 @@ fun PrimarySymbolsLayout(
 
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            row1.forEach { num -> KeyTile(text = num, modifier = Modifier.weight(1f)) { onKeyInput(num) } }
+            row1.forEach { num ->
+                KeyTile(
+                    text = num,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(num) }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            row2.forEach { sym -> KeyTile(text = sym, modifier = Modifier.weight(1f)) { onKeyInput(sym) } }
+            row2.forEach { sym ->
+                KeyTile(
+                    text = sym,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(sym) }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            KeyTile(text = "=\\<", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToSecondary() }
+            KeyTile(
+                text = "=\\<",
+                modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onSwitchToSecondary() }
 
-            row3.forEach { sym -> KeyTile(text = sym, modifier = Modifier.weight(1f)) { onKeyInput(sym) } }
+            row3.forEach { sym ->
+                KeyTile(
+                    text = sym,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(sym) }
+            }
 
             RepeatingDeleteKey(
                 modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor,
                 onClick = onBackspace,
                 onLongPressRepeat = onDeleteWord
             )
@@ -1215,27 +1455,57 @@ fun PrimarySymbolsLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            KeyTile(text = "ABC", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToQwerty() }
-            KeyTile(text = ",", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(",") }
-            KeyTile(text = "_", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput("_") }
+            KeyTile(
+                text = "ABC",
+                modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onSwitchToQwerty() }
+            KeyTile(
+                text = ",",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput(",") }
+            KeyTile(
+                text = "_",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput("_") }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(3.5f),
                 label = "",
+                containerColor = keyColor,
+                labelColor = letterColor.copy(alpha = 0.65f),
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
                 onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
-            KeyTile(text = ".", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(".") }
-            KeyTile(text = "↵", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF536DFE)) { onEnter() }
+            KeyTile(
+                text = ".",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput(".") }
+            KeyTile(
+                text = "↵",
+                modifier = Modifier.weight(1.5f),
+                containerColor = if (keyColor == Color.Transparent) Color.Transparent else Color(0xFF536DFE),
+                contentColor = if (keyColor == Color.Transparent) letterColor else Color.White
+            ) { onEnter() }
         }
     }
 }
 
 @Composable
 fun SecondarySymbolsLayout(
+    keyColor: Color,
+    specialKeyColor: Color,
+    letterColor: Color,
     onKeyInput: (String) -> Unit,
     onBackspace: () -> Unit,
     onDeleteWord: () -> Unit,
@@ -1251,22 +1521,50 @@ fun SecondarySymbolsLayout(
 
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            row1.forEach { sym -> KeyTile(text = sym, modifier = Modifier.weight(1f)) { onKeyInput(sym) } }
+            row1.forEach { sym ->
+                KeyTile(
+                    text = sym,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(sym) }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            row2.forEach { sym -> KeyTile(text = sym, modifier = Modifier.weight(1f)) { onKeyInput(sym) } }
+            row2.forEach { sym ->
+                KeyTile(
+                    text = sym,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(sym) }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            KeyTile(text = "?123", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToPrimary() }
+            KeyTile(
+                text = "?123",
+                modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onSwitchToPrimary() }
 
-            row3.forEach { sym -> KeyTile(text = sym, modifier = Modifier.weight(1f)) { onKeyInput(sym) } }
+            row3.forEach { sym ->
+                KeyTile(
+                    text = sym,
+                    modifier = Modifier.weight(1f),
+                    containerColor = keyColor,
+                    contentColor = letterColor
+                ) { onKeyInput(sym) }
+            }
 
             RepeatingDeleteKey(
                 modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor,
                 onClick = onBackspace,
                 onLongPressRepeat = onDeleteWord
             )
@@ -1274,21 +1572,48 @@ fun SecondarySymbolsLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            KeyTile(text = "ABC", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF26262E)) { onSwitchToQwerty() }
-            KeyTile(text = "<", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput("<") }
-            KeyTile(text = "12\n34", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onSwitchToPrimary() }
+            KeyTile(
+                text = "ABC",
+                modifier = Modifier.weight(1.5f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onSwitchToQwerty() }
+            KeyTile(
+                text = "<",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput("<") }
+            KeyTile(
+                text = "12\n34",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onSwitchToPrimary() }
 
             SpacebarTrackpadKey(
                 modifier = Modifier.weight(3.5f),
                 label = "",
+                containerColor = keyColor,
+                labelColor = letterColor.copy(alpha = 0.65f),
                 onSpaceClick = { onKeyInput(" ") },
                 onTrackpadActivate = { onTrackpadStateChange(true) },
                 onTrackpadDeactivate = { onTrackpadStateChange(false) },
                 onCursorMove = onCursorMove
             )
 
-            KeyTile(text = ">", modifier = Modifier.weight(1f), containerColor = Color(0xFF26262E)) { onKeyInput(">") }
-            KeyTile(text = "↵", modifier = Modifier.weight(1.5f), containerColor = Color(0xFF536DFE)) { onEnter() }
+            KeyTile(
+                text = ">",
+                modifier = Modifier.weight(1f),
+                containerColor = specialKeyColor,
+                contentColor = letterColor
+            ) { onKeyInput(">") }
+            KeyTile(
+                text = "↵",
+                modifier = Modifier.weight(1.5f),
+                containerColor = if (keyColor == Color.Transparent) Color.Transparent else Color(0xFF536DFE),
+                contentColor = if (keyColor == Color.Transparent) letterColor else Color.White
+            ) { onEnter() }
         }
     }
 }
@@ -1314,6 +1639,7 @@ fun KeyTile(
     text: String,
     modifier: Modifier = Modifier,
     containerColor: Color = Color(0xFF1E1E24),
+    contentColor: Color = Color.White,
     onClick: () -> Unit
 ) {
     Box(
@@ -1324,7 +1650,7 @@ fun KeyTile(
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        Text(text = text, color = Color.White, fontSize = 16.sp)
+        Text(text = text, color = contentColor, fontSize = 16.sp)
     }
 }
 
@@ -1333,6 +1659,8 @@ fun KeyTile(
 fun SpacebarTrackpadKey(
     modifier: Modifier = Modifier,
     label: String,
+    containerColor: Color = Color(0xFF1E1E24),
+    labelColor: Color = Color.Gray,
     onSpaceClick: () -> Unit,
     onTrackpadActivate: () -> Unit,
     onTrackpadDeactivate: () -> Unit,
@@ -1344,7 +1672,7 @@ fun SpacebarTrackpadKey(
         modifier = modifier
             .padding(horizontal = 2.dp)
             .height(48.dp)
-            .background(Color(0xFF1E1E24), RoundedCornerShape(10.dp))
+            .background(containerColor, RoundedCornerShape(10.dp))
             .pointerInput(Unit) {
                 var totalDragX = 0f
                 detectDragGestures(
@@ -1378,13 +1706,15 @@ fun SpacebarTrackpadKey(
             },
         contentAlignment = Alignment.Center
     ) {
-        Text(text = label, color = Color.Gray, fontSize = 12.sp)
+        Text(text = label, color = labelColor, fontSize = 12.sp)
     }
 }
 
 @Composable
 fun RepeatingDeleteKey(
     modifier: Modifier = Modifier,
+    containerColor: Color = Color(0xFF26262E),
+    contentColor: Color = Color.White,
     onClick: () -> Unit,
     onLongPressRepeat: () -> Unit
 ) {
@@ -1404,7 +1734,7 @@ fun RepeatingDeleteKey(
         modifier = modifier
             .padding(horizontal = 2.dp)
             .height(48.dp)
-            .background(Color(0xFF26262E), RoundedCornerShape(10.dp))
+            .background(containerColor, RoundedCornerShape(10.dp))
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
@@ -1417,6 +1747,6 @@ fun RepeatingDeleteKey(
             },
         contentAlignment = Alignment.Center
     ) {
-        Text(text = "⌫", color = Color.White, fontSize = 18.sp)
+        Text(text = "⌫", color = contentColor, fontSize = 18.sp)
     }
 }
