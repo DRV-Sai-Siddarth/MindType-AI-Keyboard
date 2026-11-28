@@ -5,12 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -22,7 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -45,6 +48,8 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.mindtype.ai.keyboard.ai.AIEngineService
+import com.mindtype.ai.keyboard.ai.GroqApiKeyManager
 import com.mindtype.ai.keyboard.ai.IAICallback
 import com.mindtype.ai.keyboard.ai.IAIEngineService
 import com.mindtype.ai.keyboard.clipboard.AppDatabase
@@ -56,6 +61,7 @@ import com.mindtype.ai.keyboard.suggestions.SuggestionPipeline
 import com.mindtype.ai.keyboard.suggestions.SuggestionType
 import com.mindtype.ai.keyboard.ui.AIDrawerLayout
 import com.mindtype.ai.keyboard.ui.GoogleEmojiPickerLayout
+import com.mindtype.ai.keyboard.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,9 +79,12 @@ class CleverKeyboardService : InputMethodService(),
     private var isBound = false
     private lateinit var clipboardHelper: ClipboardManagerHelper
     private lateinit var suggestionPipeline: SuggestionPipeline
+    private lateinit var apiKeyManager: GroqApiKeyManager
 
     private val keyboardScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val candidatesState = mutableStateOf<List<CandidateItem>>(emptyList())
+    private val hasApiKeyState = mutableStateOf(false)
+    private val aiStatusState = mutableStateOf<String?>(null)
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
@@ -104,23 +113,35 @@ class CleverKeyboardService : InputMethodService(),
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
+        apiKeyManager = GroqApiKeyManager(applicationContext)
+        hasApiKeyState.value = apiKeyManager.hasApiKey()
+
         clipboardHelper = ClipboardManagerHelper(this)
         clipboardHelper.startListening()
 
-        // Initialize pipeline
         suggestionPipeline = SuggestionPipeline(applicationContext)
 
-        // Load dictionary asynchronously in background scope
         keyboardScope.launch(Dispatchers.IO) {
             suggestionPipeline.loadDictionaryFromAssets("dictionary.txt")
         }
 
+        bindAIEngineService()
+    }
+
+    private fun bindAIEngineService() {
         try {
-            val intent = Intent(this, com.mindtype.ai.keyboard.ai.AIEngineService::class.java)
+            val intent = Intent(this, AIEngineService::class.java)
             bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         } catch (e: Exception) {
             e.printStackTrace()
         }
+    }
+
+    private fun openSettingsActivity() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 
     override fun onCreateInputView(): View {
@@ -147,6 +168,9 @@ class CleverKeyboardService : InputMethodService(),
 
                 StyledKeyboardEngineUI(
                     clipboardItems = clipboardItems,
+                    hasApiKey = hasApiKeyState.value,
+                    aiStatusMessage = aiStatusState.value,
+                    onOpenSettings = ::openSettingsActivity,
                     onAITrigger = { prompt -> executeAITask(prompt) },
                     candidates = candidatesState.value,
                     onKeyPress = ::commitKey,
@@ -180,19 +204,9 @@ class CleverKeyboardService : InputMethodService(),
     }
 
     private fun updateSuggestions() {
-        val ic = currentInputConnection
-        if (ic == null) {
-            android.util.Log.d("MindTypeDebug", "InputConnection is NULL")
-            return
-        }
-
+        val ic = currentInputConnection ?: return
         val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
-        android.util.Log.d("MindTypeDebug", "Text before cursor: '$textBeforeCursor'")
-
-        val suggestions = suggestionPipeline.processInput(textBeforeCursor)
-        android.util.Log.d("MindTypeDebug", "Suggestions count: ${suggestions.size}")
-
-        candidatesState.value = suggestions
+        candidatesState.value = suggestionPipeline.processInput(textBeforeCursor)
     }
 
     private fun handleCandidateClick(candidate: CandidateItem) {
@@ -300,41 +314,75 @@ class CleverKeyboardService : InputMethodService(),
     }
 
     private fun executeAITask(promptPrefix: String) {
-        val ic = currentInputConnection ?: return
-        val selectedText = ic.getSelectedText(0)?.toString()
-        val textToProcess = if (!selectedText.isNullOrEmpty()) {
-            selectedText
-        } else {
-            ic.getTextBeforeCursor(500, 0)?.toString() ?: ""
+        hasApiKeyState.value = apiKeyManager.hasApiKey()
+        if (!hasApiKeyState.value) {
+            aiStatusState.value = "Set your Groq API key in MindType Settings first."
+            Toast.makeText(this, "Set your Groq API key in MindType Settings", Toast.LENGTH_SHORT).show()
+            openSettingsActivity()
+            return
         }
 
-        if (textToProcess.isBlank()) return
-        val service = aiService ?: return
+        val ic = currentInputConnection ?: return
+        val selectedText = ic.getSelectedText(0)?.toString()
+        val textBefore = ic.getTextBeforeCursor(500, 0)?.toString().orEmpty()
+        val textToProcess = if (!selectedText.isNullOrEmpty()) selectedText else textBefore
+
+        if (textToProcess.isBlank()) {
+            aiStatusState.value = "Type or select some text first."
+            Toast.makeText(this, "Type or select some text first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val service = aiService
+        if (service == null) {
+            bindAIEngineService()
+            aiStatusState.value = "Connecting to AI service, tap again..."
+            return
+        }
+
+        aiStatusState.value = null
+        val mainHandler = Handler(Looper.getMainLooper())
 
         try {
             service.generateText(
-                "$promptPrefix: $textToProcess",
+                "$promptPrefix\n\n$textToProcess",
                 "",
-                false,
+                true,
                 object : IAICallback.Stub() {
                     private var firstToken = true
 
                     override fun onTokenReceived(token: String) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            if (firstToken && !selectedText.isNullOrEmpty()) {
-                                ic.commitText("", 1)
+                        mainHandler.post {
+                            if (firstToken) {
+                                if (!selectedText.isNullOrEmpty()) {
+                                    ic.commitText("", 1)
+                                } else {
+                                    // Replace the text before cursor that was processed
+                                    ic.deleteSurroundingText(textBefore.length, 0)
+                                }
                                 firstToken = false
                             }
                             ic.commitText(token, 1)
                         }
                     }
 
-                    override fun onError(message: String) {}
-                    override fun onComplete() {}
+                    override fun onError(message: String) {
+                        mainHandler.post {
+                            aiStatusState.value = message
+                            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+
+                    override fun onComplete() {
+                        mainHandler.post {
+                            aiStatusState.value = null
+                            updateSuggestions()
+                        }
+                    }
                 }
             )
         } catch (e: Exception) {
-            e.printStackTrace()
+            aiStatusState.value = e.localizedMessage ?: "Failed to reach AI service"
         }
     }
 
@@ -342,6 +390,10 @@ class CleverKeyboardService : InputMethodService(),
         super.onStartInputView(info, restarting)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        hasApiKeyState.value = apiKeyManager.hasApiKey()
+        if (!isBound) {
+            bindAIEngineService()
+        }
         updateSuggestions()
     }
 
@@ -356,7 +408,11 @@ class CleverKeyboardService : InputMethodService(),
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
         if (isBound) {
-            try { unbindService(serviceConnection) } catch (e: Exception) { e.printStackTrace() }
+            try {
+                unbindService(serviceConnection)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
         }
         keyboardScope.cancel()
     }
@@ -365,6 +421,9 @@ class CleverKeyboardService : InputMethodService(),
 @Composable
 fun StyledKeyboardEngineUI(
     clipboardItems: List<ClipboardItem>,
+    hasApiKey: Boolean,
+    aiStatusMessage: String?,
+    onOpenSettings: () -> Unit,
     onAITrigger: (String) -> Unit,
     onKeyPress: (String) -> Unit,
     onBackspace: () -> Unit,
@@ -395,10 +454,10 @@ fun StyledKeyboardEngineUI(
             verticalAlignment = Alignment.CenterVertically
         ) {
             BlueIconBadge("✨") { page = KeyboardPage.AI }
-            BlueIconBadge("📝") { onAITrigger("Rephrase and improve") }
-            BlueIconBadge("🤖") { onAITrigger("Ask ChatGPT") }
+            BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
+            BlueIconBadge("🤖") { onAITrigger("Answer or respond concisely to this:") }
             BlueIconBadge("📋") { page = KeyboardPage.CLIPBOARD }
-            BlueIconBadge("文A") { onAITrigger("Translate to English") }
+            BlueIconBadge("文A") { onAITrigger("Translate the following text into clear, natural English:") }
 
             Spacer(modifier = Modifier.width(8.dp))
             Text("|", color = Color(0xFF33333D), fontSize = 18.sp)
@@ -407,7 +466,7 @@ fun StyledKeyboardEngineUI(
             IconButton(onClick = { page = KeyboardPage.EMOJI }) {
                 Text("😀", fontSize = 20.sp)
             }
-            IconButton(onClick = { }) {
+            IconButton(onClick = onOpenSettings) {
                 Text("•••", color = Color.White, fontSize = 16.sp)
             }
             IconButton(onClick = { }) {
@@ -436,6 +495,9 @@ fun StyledKeyboardEngineUI(
                 when (page) {
                     KeyboardPage.AI -> {
                         AIDrawerLayout(
+                            hasApiKey = hasApiKey,
+                            aiStatusMessage = aiStatusMessage,
+                            onOpenSettings = onOpenSettings,
                             onPromptSelect = { promptPrefix ->
                                 onAITrigger(promptPrefix)
                                 page = KeyboardPage.QWERTY
