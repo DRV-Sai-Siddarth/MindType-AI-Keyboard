@@ -6,7 +6,10 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "clipboard_history",
-    indices = [Index(value = ["content"], unique = true)]
+    indices = [
+        Index(value = ["content"], unique = true),
+        Index(value = ["isPinned", "timestamp"])
+    ]
 )
 data class ClipboardItem(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

@@ -1,13 +1,10 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older that API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="sharedpref" path="mindtype_keyboard_ui_settings.xml" />
+    <exclude domain="sharedpref" path="mindtype_secure_groq_prefs.xml" />
+    <exclude domain="sharedpref" path="mindtype_groq_prefs_fallback.xml" />
+    <exclude domain="database" path="mindtype_db" />
+    <exclude domain="database" path="mindtype_db-wal" />
+    <exclude domain="database" path="mindtype_db-shm" />
+    <exclude domain="database" path="user_learning_db" />
 </full-backup-content>

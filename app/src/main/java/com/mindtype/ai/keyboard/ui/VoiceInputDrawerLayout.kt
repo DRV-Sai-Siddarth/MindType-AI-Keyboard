@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,7 +33,14 @@ fun VoiceInputDrawerLayout(
     onRequestPermission: () -> Unit,
     onBackToQwerty: () -> Unit
 ) {
-    // Normalize SpeechRecognizer rmsdB (-2f..10f) to a smooth 1.0f..1.35f pulse scale
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isListening) {
+                onToggleListening()
+            }
+        }
+    }
+
     val normalizedLevel = ((rmsDb + 2f) / 12f).coerceIn(0f, 1f)
     val pulseScale by animateFloatAsState(
         targetValue = if (isListening) 1.0f + (normalizedLevel * 0.35f) else 1.0f,
@@ -45,7 +53,6 @@ fun VoiceInputDrawerLayout(
             .height(230.dp)
             .padding(6.dp)
     ) {
-        // Header Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -118,7 +125,6 @@ fun VoiceInputDrawerLayout(
                 verticalArrangement = Arrangement.SpaceEvenly,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Live transcript / status text
                 Text(
                     text = when {
                         partialText.isNotBlank() -> partialText
@@ -139,7 +145,6 @@ fun VoiceInputDrawerLayout(
                         .padding(horizontal = 16.dp)
                 )
 
-                // Animated Mic / Stop Button
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier.size(84.dp)

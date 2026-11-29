@@ -51,7 +51,7 @@ fun SuggestionBar(
             ) {
                 items(
                     items = candidates,
-                    key = { "${it.type.name}_${it.text}" }
+                    key = { candidate -> candidate.type.ordinal * 1_000_003 + candidate.text.hashCode() }
                 ) { candidate ->
                     CandidateChip(
                         candidate = candidate,

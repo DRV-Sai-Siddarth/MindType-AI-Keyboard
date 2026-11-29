@@ -8,6 +8,8 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.inputmethodservice.InputMethodService
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -45,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -71,6 +74,7 @@ import com.mindtype.ai.keyboard.ai.IAIEngineService
 import com.mindtype.ai.keyboard.clipboard.AppDatabase
 import com.mindtype.ai.keyboard.clipboard.ClipboardItem
 import com.mindtype.ai.keyboard.clipboard.ClipboardManagerHelper
+import com.mindtype.ai.keyboard.engine.TextNormalizer
 import com.mindtype.ai.keyboard.suggestions.CandidateItem
 import com.mindtype.ai.keyboard.suggestions.SuggestionBar
 import com.mindtype.ai.keyboard.suggestions.SuggestionPipeline
@@ -80,12 +84,16 @@ import com.mindtype.ai.keyboard.ui.GoogleEmojiPickerLayout
 import com.mindtype.ai.keyboard.ui.MainActivity
 import com.mindtype.ai.keyboard.ui.TranslateDrawerLayout
 import com.mindtype.ai.keyboard.ui.VoiceInputDrawerLayout
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 
@@ -97,25 +105,51 @@ class CleverKeyboardService : InputMethodService(),
 
     private var aiService: IAIEngineService? = null
     private var isBound = false
+    private var serviceReadyDeferred: CompletableDeferred<IAIEngineService>? = null
+    private var aiIdleUnbindJob: Job? = null
+
     private lateinit var clipboardHelper: ClipboardManagerHelper
     private lateinit var suggestionPipeline: SuggestionPipeline
     private lateinit var apiKeyManager: GroqApiKeyManager
     private lateinit var settingsManager: KeyboardSettingsManager
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val keyboardScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var suggestionJob: Job? = null
+
+    private val cachedAudioManager: AudioManager? by lazy {
+        getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    private val cachedVibrator: Vibrator? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+    }
+
+    private val tickVibrationEffect: VibrationEffect by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+        } else {
+            VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE)
+        }
+    }
+
     private val candidatesState = mutableStateOf<List<CandidateItem>>(emptyList())
     private val hasApiKeyState = mutableStateOf(false)
     private val aiStatusState = mutableStateOf<String?>(null)
 
-    // Translation panel state
     private val targetLanguageState = mutableStateOf(GroqApiKeyManager.DEFAULT_TARGET_LANGUAGE)
     private val translateSourcePreviewState = mutableStateOf("")
     private val translatedOutputState = mutableStateOf("")
     private val isTranslatingState = mutableStateOf(false)
     private val translateStatusState = mutableStateOf<String?>(null)
 
-    // Voice Speech-to-Text state
     private var speechRecognizer: SpeechRecognizer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private val hasMicPermissionState = mutableStateOf(false)
     private val isListeningState = mutableStateOf(false)
     private val voiceRmsState = mutableFloatStateOf(0f)
@@ -134,13 +168,17 @@ class CleverKeyboardService : InputMethodService(),
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            aiService = IAIEngineService.Stub.asInterface(service)
+            val stub = IAIEngineService.Stub.asInterface(service)
+            aiService = stub
             isBound = true
+            serviceReadyDeferred?.complete(stub)
+            scheduleAIIdleUnbind()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             aiService = null
             isBound = false
+            serviceReadyDeferred = null
         }
     }
 
@@ -155,16 +193,21 @@ class CleverKeyboardService : InputMethodService(),
         targetLanguageState.value = apiKeyManager.getTargetLanguage()
         hasMicPermissionState.value = checkMicPermission()
 
-        clipboardHelper = ClipboardManagerHelper(this)
+        clipboardHelper = ClipboardManagerHelper(applicationContext)
         clipboardHelper.startListening()
 
         suggestionPipeline = SuggestionPipeline(applicationContext)
+        suggestionPipeline.warmUpAsync()
+    }
 
-        keyboardScope.launch(Dispatchers.IO) {
-            suggestionPipeline.loadDictionaryFromAssets("dictionary.txt")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            suggestionPipeline.trimMemory(releaseAll = level >= TRIM_MEMORY_COMPLETE)
+            if (level >= TRIM_MEMORY_MODERATE) {
+                unbindAIEngineService()
+            }
         }
-
-        bindAIEngineService()
     }
 
     private fun checkMicPermission(): Boolean {
@@ -178,44 +221,76 @@ class CleverKeyboardService : InputMethodService(),
         val currentSettings = settingsManager.getSettings()
 
         if (currentSettings.soundEnabled) {
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             val soundType = if (isDeleteOrSpace) {
                 AudioManager.FX_KEYPRESS_SPACEBAR
             } else {
                 AudioManager.FX_KEYPRESS_STANDARD
             }
-            audioManager?.playSoundEffect(soundType, -1f)
+            cachedAudioManager?.playSoundEffect(soundType, -1f)
         }
 
         if (currentSettings.vibrateEnabled) {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                manager?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-
-            if (vibrator?.hasVibrator() == true) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(
-                        VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE)
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(18L)
-                }
+            val vibrator = cachedVibrator ?: return
+            if (vibrator.hasVibrator()) {
+                vibrator.vibrate(tickVibrationEffect)
             }
         }
     }
 
-    private fun bindAIEngineService() {
-        try {
-            val intent = Intent(this, AIEngineService::class.java)
-            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        } catch (e: Exception) {
-            e.printStackTrace()
+    private suspend fun ensureAIServiceConnected(): IAIEngineService? {
+        aiService?.let {
+            scheduleAIIdleUnbind()
+            return it
         }
+
+        var deferred = serviceReadyDeferred
+        if (deferred == null) {
+            val newDeferred = CompletableDeferred<IAIEngineService>()
+            serviceReadyDeferred = newDeferred
+            val bound = try {
+                val intent = Intent(this, AIEngineService::class.java)
+                bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            } catch (_: Exception) {
+                false
+            }
+            if (!bound) {
+                serviceReadyDeferred = null
+                return null
+            }
+            deferred = newDeferred
+        }
+
+        return withTimeoutOrNull(3500L) {
+            deferred.await()
+        }
+    }
+
+    private fun warmUpAIServiceOnDemand() {
+        keyboardScope.launch {
+            ensureAIServiceConnected()
+        }
+    }
+
+    private fun scheduleAIIdleUnbind() {
+        aiIdleUnbindJob?.cancel()
+        aiIdleUnbindJob = keyboardScope.launch {
+            delay(AI_IDLE_UNBIND_MS)
+            unbindAIEngineService()
+        }
+    }
+
+    private fun unbindAIEngineService() {
+        aiIdleUnbindJob?.cancel()
+        aiIdleUnbindJob = null
+        if (isBound) {
+            try {
+                unbindService(serviceConnection)
+            } catch (_: Exception) {
+            }
+        }
+        aiService = null
+        isBound = false
+        serviceReadyDeferred = null
     }
 
     private fun openSettingsActivity() {
@@ -225,6 +300,26 @@ class CleverKeyboardService : InputMethodService(),
         startActivity(intent)
     }
 
+    private fun requestVoiceAudioFocus() {
+        val audioManager = cachedAudioManager ?: return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .build()
+        audioFocusRequest = req
+        audioManager.requestAudioFocus(req)
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        val audioManager = cachedAudioManager ?: return
+        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+    }
+
     private fun startVoiceListening() {
         hasMicPermissionState.value = checkMicPermission()
         if (!hasMicPermissionState.value) {
@@ -232,18 +327,19 @@ class CleverKeyboardService : InputMethodService(),
             return
         }
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        if (!SpeechRecognizer.isRecognitionAvailable(applicationContext)) {
             voiceErrorState.value = "Speech recognition service is not available on this device."
             return
         }
 
         stopVoiceListening(commitPending = false)
+        requestVoiceAudioFocus()
 
         voiceErrorState.value = null
         voicePartialTextState.value = ""
-        voiceRmsState.value = 0f
+        voiceRmsState.floatValue = 0f
 
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(applicationContext)
         speechRecognizer = recognizer
 
         recognizer.setRecognitionListener(object : RecognitionListener {
@@ -270,6 +366,7 @@ class CleverKeyboardService : InputMethodService(),
                 isListeningState.value = false
                 voiceRmsState.floatValue = 0f
                 currentInputConnection?.finishComposingText()
+                abandonVoiceAudioFocus()
 
                 voiceErrorState.value = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap mic to try again."
@@ -285,6 +382,7 @@ class CleverKeyboardService : InputMethodService(),
             override fun onResults(results: Bundle?) {
                 isListeningState.value = false
                 voiceRmsState.floatValue = 0f
+                abandonVoiceAudioFocus()
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val finalSpoken = matches?.firstOrNull()?.trim().orEmpty()
 
@@ -333,6 +431,7 @@ class CleverKeyboardService : InputMethodService(),
             isListeningState.value = true
         } catch (e: Exception) {
             isListeningState.value = false
+            abandonVoiceAudioFocus()
             voiceErrorState.value = e.localizedMessage ?: "Failed to start microphone."
         }
     }
@@ -350,10 +449,12 @@ class CleverKeyboardService : InputMethodService(),
             speechRecognizer = null
             isListeningState.value = false
             voiceRmsState.floatValue = 0f
+            abandonVoiceAudioFocus()
         }
     }
 
     private fun prepareTranslatePanel() {
+        warmUpAIServiceOnDemand()
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         targetLanguageState.value = apiKeyManager.getTargetLanguage()
         translatedOutputState.value = ""
@@ -373,7 +474,7 @@ class CleverKeyboardService : InputMethodService(),
     private fun executeTranslation(targetLanguage: String) {
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         if (!hasApiKeyState.value) {
-            translateStatusState.value = "Set your Groq API key in MindType Settings first."
+            translateStatusState.value = "Set your API key in MindType Settings first."
             return
         }
 
@@ -388,49 +489,53 @@ class CleverKeyboardService : InputMethodService(),
             return
         }
 
-        val service = aiService
-        if (service == null) {
-            bindAIEngineService()
-            translateStatusState.value = "Connecting to AI service, tap Translate again..."
-            return
-        }
-
         translatedOutputState.value = ""
         translateStatusState.value = null
         isTranslatingState.value = true
 
-        val mainHandler = Handler(Looper.getMainLooper())
-        val prompt = "Translate the following text naturally into $targetLanguage. Return ONLY the translated text:\n\n$textToTranslate"
+        keyboardScope.launch {
+            val service = ensureAIServiceConnected()
+            if (service == null) {
+                isTranslatingState.value = false
+                translateStatusState.value = "Unable to connect to AI service."
+                return@launch
+            }
 
-        try {
-            service.generateText(
-                prompt,
-                "",
-                true,
-                object : IAICallback.Stub() {
-                    override fun onTokenReceived(token: String) {
-                        mainHandler.post {
-                            translatedOutputState.value += token
+            scheduleAIIdleUnbind()
+            val prompt = "Translate the following text naturally into $targetLanguage. Return ONLY the translated text:\n\n$textToTranslate"
+
+            try {
+                service.generateText(
+                    prompt,
+                    "",
+                    true,
+                    object : IAICallback.Stub() {
+                        override fun onTokenReceived(token: String) {
+                            mainHandler.post {
+                                translatedOutputState.value += token
+                            }
+                        }
+
+                        override fun onError(message: String) {
+                            mainHandler.post {
+                                isTranslatingState.value = false
+                                translateStatusState.value = message
+                                scheduleAIIdleUnbind()
+                            }
+                        }
+
+                        override fun onComplete() {
+                            mainHandler.post {
+                                isTranslatingState.value = false
+                                scheduleAIIdleUnbind()
+                            }
                         }
                     }
-
-                    override fun onError(message: String) {
-                        mainHandler.post {
-                            isTranslatingState.value = false
-                            translateStatusState.value = message
-                        }
-                    }
-
-                    override fun onComplete() {
-                        mainHandler.post {
-                            isTranslatingState.value = false
-                        }
-                    }
-                }
-            )
-        } catch (e: Exception) {
-            isTranslatingState.value = false
-            translateStatusState.value = e.localizedMessage ?: "Translation failed"
+                )
+            } catch (e: Exception) {
+                isTranslatingState.value = false
+                translateStatusState.value = e.localizedMessage ?: "Translation failed"
+            }
         }
     }
 
@@ -472,8 +577,16 @@ class CleverKeyboardService : InputMethodService(),
             setViewTreeSavedStateRegistryOwner(this@CleverKeyboardService)
 
             setContent {
-                val db = remember { AppDatabase.getDatabase(this@CleverKeyboardService) }
-                val clipboardItems by db.clipboardDao().getAllItems().collectAsState(initial = emptyList())
+                var clipboardItems by remember { mutableStateOf<List<ClipboardItem>>(emptyList()) }
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        AppDatabase.getDatabase(applicationContext)
+                            .clipboardDao()
+                            .getAllItems()
+                    }.collect { items ->
+                        clipboardItems = items
+                    }
+                }
                 val keyboardSettings by settingsManager.settingsFlow.collectAsState()
 
                 StyledKeyboardEngineUI(
@@ -493,6 +606,7 @@ class CleverKeyboardService : InputMethodService(),
                     voiceErrorMessage = voiceErrorState.value,
                     onStartVoice = ::startVoiceListening,
                     onStopVoice = { stopVoiceListening(commitPending = true) },
+                    onOpenAIDrawer = ::warmUpAIServiceOnDemand,
                     onOpenTranslate = ::prepareTranslatePanel,
                     onLanguageSelected = { lang ->
                         targetLanguageState.value = lang
@@ -548,7 +662,13 @@ class CleverKeyboardService : InputMethodService(),
     private fun updateSuggestions() {
         val ic = currentInputConnection ?: return
         val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
-        candidatesState.value = suggestionPipeline.processInput(textBeforeCursor)
+        suggestionJob?.cancel()
+        suggestionJob = keyboardScope.launch {
+            if (textBeforeCursor.isNotEmpty() && !textBeforeCursor.last().isWhitespace()) {
+                delay(SUGGESTION_DEBOUNCE_MS)
+            }
+            candidatesState.value = suggestionPipeline.processInput(textBeforeCursor)
+        }
     }
 
     private fun handleCandidateClick(candidate: CandidateItem) {
@@ -558,22 +678,24 @@ class CleverKeyboardService : InputMethodService(),
 
         when (candidate.type) {
             SuggestionType.WORD_COMPLETION -> {
-                val tokens = textBeforeCursor.trimEnd().split(Regex("\\s+"))
-                val lastToken = tokens.lastOrNull() ?: ""
+                val tokens = TextNormalizer.splitWhitespace(textBeforeCursor)
+                val lastToken = tokens.lastOrNull().orEmpty()
 
                 ic.deleteSurroundingText(lastToken.length, 0)
                 ic.commitText("${candidate.text} ", 1)
 
                 val prevWord = tokens.getOrNull(tokens.size - 2)
-                suggestionPipeline.learn(prevWord, candidate.text)
+                val twoWordsAgo = tokens.getOrNull(tokens.size - 3)
+                suggestionPipeline.learn(prevWord, candidate.text, twoWordsAgo)
             }
 
             SuggestionType.NEXT_WORD_PREDICTION -> {
                 ic.commitText("${candidate.text} ", 1)
 
-                val tokens = textBeforeCursor.trim().split(Regex("\\s+"))
+                val tokens = TextNormalizer.splitWhitespace(textBeforeCursor)
                 val lastWord = tokens.lastOrNull()
-                suggestionPipeline.learn(lastWord, candidate.text)
+                val twoWordsAgo = tokens.getOrNull(tokens.size - 2)
+                suggestionPipeline.learn(lastWord, candidate.text, twoWordsAgo)
             }
 
             SuggestionType.EMOJI -> {
@@ -612,11 +734,17 @@ class CleverKeyboardService : InputMethodService(),
             return
         }
 
-        val beforeText = ic.getTextBeforeCursor(100, 0)?.toString() ?: ""
+        val beforeText = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
         if (beforeText.isEmpty()) return
 
-        val match = Regex("""(\s+|\w+|\W)$""").find(beforeText)
-        val deleteLength = match?.value?.length ?: 1
+        var idx = beforeText.length - 1
+        val lastCh = beforeText[idx]
+        when {
+            lastCh.isWhitespace() -> while (idx >= 0 && beforeText[idx].isWhitespace()) idx--
+            lastCh.isLetterOrDigit() || lastCh == '_' -> while (idx >= 0 && (beforeText[idx].isLetterOrDigit() || beforeText[idx] == '_')) idx--
+            else -> idx--
+        }
+        val deleteLength = (beforeText.length - 1 - idx).coerceAtLeast(1)
         ic.deleteSurroundingText(deleteLength, 0)
     }
 
@@ -648,7 +776,7 @@ class CleverKeyboardService : InputMethodService(),
         val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
         if (textBeforeCursor.isEmpty() || textBeforeCursor.last().isWhitespace()) return false
 
-        val tokens = textBeforeCursor.split(Regex("\\s+"))
+        val tokens = TextNormalizer.splitWhitespace(textBeforeCursor)
         val currentToken = tokens.lastOrNull().orEmpty()
         if (currentToken.length < 2) return false
 
@@ -671,7 +799,8 @@ class CleverKeyboardService : InputMethodService(),
         ic.commitText("$replacement$suffix", 1)
 
         val prevWord = tokens.getOrNull(tokens.size - 2)
-        suggestionPipeline.learn(prevWord, replacement)
+        val twoWordsAgo = tokens.getOrNull(tokens.size - 3)
+        suggestionPipeline.learn(prevWord, replacement, twoWordsAgo)
         return true
     }
 
@@ -687,12 +816,13 @@ class CleverKeyboardService : InputMethodService(),
                 return
             }
 
-            val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty().trim()
-            val tokens = textBeforeCursor.split(Regex("\\s+"))
+            val textBeforeCursor = ic.getTextBeforeCursor(100, 0)?.toString().orEmpty()
+            val tokens = TextNormalizer.splitWhitespace(textBeforeCursor)
             if (tokens.isNotEmpty()) {
                 val lastWord = tokens.last()
                 val prevWord = tokens.getOrNull(tokens.size - 2)
-                suggestionPipeline.learn(prevWord, lastWord)
+                val twoWordsAgo = tokens.getOrNull(tokens.size - 3)
+                suggestionPipeline.learn(prevWord, lastWord, twoWordsAgo)
             }
         }
 
@@ -703,8 +833,8 @@ class CleverKeyboardService : InputMethodService(),
     private fun executeAITask(promptPrefix: String) {
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         if (!hasApiKeyState.value) {
-            aiStatusState.value = "Set your Groq API key in MindType Settings first."
-            Toast.makeText(this, "Set your Groq API key in MindType Settings", Toast.LENGTH_SHORT).show()
+            aiStatusState.value = "Set your API key in MindType Settings first."
+            Toast.makeText(this, "Set your API key in MindType Settings", Toast.LENGTH_SHORT).show()
             openSettingsActivity()
             return
         }
@@ -720,55 +850,59 @@ class CleverKeyboardService : InputMethodService(),
             return
         }
 
-        val service = aiService
-        if (service == null) {
-            bindAIEngineService()
-            aiStatusState.value = "Connecting to AI service, tap again..."
-            return
-        }
-
         aiStatusState.value = null
-        val mainHandler = Handler(Looper.getMainLooper())
 
-        try {
-            service.generateText(
-                "$promptPrefix\n\n$textToProcess",
-                "",
-                true,
-                object : IAICallback.Stub() {
-                    private var firstToken = true
+        keyboardScope.launch {
+            val service = ensureAIServiceConnected()
+            if (service == null) {
+                aiStatusState.value = "Unable to connect to AI service."
+                return@launch
+            }
 
-                    override fun onTokenReceived(token: String) {
-                        mainHandler.post {
-                            if (firstToken) {
-                                if (!selectedText.isNullOrEmpty()) {
-                                    ic.commitText("", 1)
-                                } else {
-                                    ic.deleteSurroundingText(textBefore.length, 0)
+            scheduleAIIdleUnbind()
+
+            try {
+                service.generateText(
+                    "$promptPrefix\n\n$textToProcess",
+                    "",
+                    true,
+                    object : IAICallback.Stub() {
+                        private var firstToken = true
+
+                        override fun onTokenReceived(token: String) {
+                            mainHandler.post {
+                                if (firstToken) {
+                                    if (!selectedText.isNullOrEmpty()) {
+                                        ic.commitText("", 1)
+                                    } else {
+                                        ic.deleteSurroundingText(textBefore.length, 0)
+                                    }
+                                    firstToken = false
                                 }
-                                firstToken = false
+                                ic.commitText(token, 1)
                             }
-                            ic.commitText(token, 1)
                         }
-                    }
 
-                    override fun onError(message: String) {
-                        mainHandler.post {
-                            aiStatusState.value = message
-                            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                        override fun onError(message: String) {
+                            mainHandler.post {
+                                aiStatusState.value = message
+                                Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+                                scheduleAIIdleUnbind()
+                            }
                         }
-                    }
 
-                    override fun onComplete() {
-                        mainHandler.post {
-                            aiStatusState.value = null
-                            updateSuggestions()
+                        override fun onComplete() {
+                            mainHandler.post {
+                                aiStatusState.value = null
+                                updateSuggestions()
+                                scheduleAIIdleUnbind()
+                            }
                         }
                     }
-                }
-            )
-        } catch (e: Exception) {
-            aiStatusState.value = e.localizedMessage ?: "Failed to reach AI service"
+                )
+            } catch (e: Exception) {
+                aiStatusState.value = e.localizedMessage ?: "Failed to reach AI service"
+            }
         }
     }
 
@@ -778,14 +912,12 @@ class CleverKeyboardService : InputMethodService(),
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         hasApiKeyState.value = apiKeyManager.hasApiKey()
         hasMicPermissionState.value = checkMicPermission()
-        if (!isBound) {
-            bindAIEngineService()
-        }
         updateSuggestions()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        suggestionJob?.cancel()
         stopVoiceListening(commitPending = true)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -793,17 +925,20 @@ class CleverKeyboardService : InputMethodService(),
 
     override fun onDestroy() {
         super.onDestroy()
+        suggestionJob?.cancel()
         stopVoiceListening(commitPending = false)
+        clipboardHelper.stopListening()
+        settingsManager.close()
+        suggestionPipeline.close()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         store.clear()
-        if (isBound) {
-            try {
-                unbindService(serviceConnection)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        unbindAIEngineService()
         keyboardScope.cancel()
+    }
+
+    companion object {
+        private const val AI_IDLE_UNBIND_MS = 120_000L
+        private const val SUGGESTION_DEBOUNCE_MS = 18L
     }
 }
 
@@ -825,6 +960,7 @@ fun StyledKeyboardEngineUI(
     voiceErrorMessage: String?,
     onStartVoice: () -> Unit,
     onStopVoice: () -> Unit,
+    onOpenAIDrawer: () -> Unit,
     onOpenTranslate: () -> Unit,
     onLanguageSelected: (String) -> Unit,
     onTranslateClick: (String) -> Unit,
@@ -853,13 +989,21 @@ fun StyledKeyboardEngineUI(
     val suggestionBarBgColor = if (isImageMode) Color.Transparent else bgColor
     val suggestionChipBgColor = if (isImageMode) Color.Transparent else keyColor
 
-    val bgBitmap = remember(
+    var bgBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(
         keyboardSettings.backgroundImagePath,
         keyboardSettings.backgroundImageTimestamp
     ) {
         val path = keyboardSettings.backgroundImagePath
-        if (path != null && File(path).exists()) {
-            BitmapFactory.decodeFile(path)?.asImageBitmap()
+        bgBitmap = if (path != null) {
+            withContext(Dispatchers.IO) {
+                val file = File(path)
+                if (file.exists()) {
+                    BitmapFactory.decodeFile(path)?.asImageBitmap()
+                } else {
+                    null
+                }
+            }
         } else {
             null
         }
@@ -870,9 +1014,10 @@ fun StyledKeyboardEngineUI(
             .fillMaxWidth()
             .background(if (isImageMode && bgBitmap != null) Color.Black else Color(keyboardSettings.backgroundColor))
     ) {
-        if (isImageMode && bgBitmap != null) {
+        val activeBitmap = bgBitmap
+        if (isImageMode && activeBitmap != null) {
             Image(
-                bitmap = bgBitmap,
+                bitmap = activeBitmap,
                 contentDescription = "Keyboard Background",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize()
@@ -889,7 +1034,6 @@ fun StyledKeyboardEngineUI(
                 .fillMaxWidth()
                 .padding(vertical = 4.dp, horizontal = 2.dp)
         ) {
-            // ROW 1: Blue Icon AI Toolbar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -901,6 +1045,7 @@ fun StyledKeyboardEngineUI(
                 BlueIconBadge("✨") {
                     isTrackpadActive = false
                     if (isVoiceListening) onStopVoice()
+                    onOpenAIDrawer()
                     page = KeyboardPage.AI
                 }
                 BlueIconBadge("📝") { onAITrigger("Rephrase and improve the flow of this text:") }
@@ -948,7 +1093,6 @@ fun StyledKeyboardEngineUI(
                 }
             }
 
-            // ROW 2: Fixed Suggestion Bar (Themed or Transparent in Image Mode)
             val isTypingPage = page == KeyboardPage.QWERTY ||
                     page == KeyboardPage.SYMBOLS_PRIMARY ||
                     page == KeyboardPage.SYMBOLS_SECONDARY
@@ -964,7 +1108,6 @@ fun StyledKeyboardEngineUI(
                 Spacer(modifier = Modifier.height(4.dp))
             }
 
-            // ROW 3: Interactive Layout Area
             Box(modifier = Modifier.fillMaxWidth()) {
                 val keyAlpha = if (isTrackpadActive) 0.15f else 1.0f
 
@@ -1105,8 +1248,7 @@ fun StyledKeyboardEngineUI(
                         KeyboardPage.CLIPBOARD -> {
                             val coroutineScope = rememberCoroutineScope()
                             val context = LocalContext.current
-                            val db = remember(context) { AppDatabase.getDatabase(context) }
-                            val dao = remember(db) { db.clipboardDao() }
+                            val dao = remember(context) { AppDatabase.getDatabase(context).clipboardDao() }
 
                             ClipboardDrawerLayout(
                                 items = clipboardItems,
@@ -1261,15 +1403,11 @@ fun QwertyLayout(
     onTrackpadStateChange: (Boolean) -> Unit,
     onCursorMove: (Int) -> Unit
 ) {
-    val numberRow = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-    val row1 = listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P")
-    val row2 = listOf("A", "S", "D", "F", "G", "H", "J", "K", "L")
-    val row3 = listOf("Z", "X", "C", "V", "B", "N", "M")
     val isUppercase = shiftState != ShiftState.LOWER
 
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            numberRow.forEach { num ->
+            NUMBER_ROW.forEach { num ->
                 KeyTile(
                     text = num,
                     modifier = Modifier.weight(1f),
@@ -1281,30 +1419,28 @@ fun QwertyLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            row1.forEach { key ->
+            val row = if (isUppercase) QWERTY_ROW_1_UPPER else QWERTY_ROW_1_LOWER
+            row.forEach { key ->
                 KeyTile(
-                    text = if (isUppercase) key else key.lowercase(),
+                    text = key,
                     modifier = Modifier.weight(1f),
                     containerColor = keyColor,
                     contentColor = letterColor
-                ) {
-                    onKeyInput(if (isUppercase) key else key.lowercase())
-                }
+                ) { onKeyInput(key) }
             }
         }
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
             Spacer(modifier = Modifier.weight(0.5f))
-            row2.forEach { key ->
+            val row = if (isUppercase) QWERTY_ROW_2_UPPER else QWERTY_ROW_2_LOWER
+            row.forEach { key ->
                 KeyTile(
-                    text = if (isUppercase) key else key.lowercase(),
+                    text = key,
                     modifier = Modifier.weight(1f),
                     containerColor = keyColor,
                     contentColor = letterColor
-                ) {
-                    onKeyInput(if (isUppercase) key else key.lowercase())
-                }
+                ) { onKeyInput(key) }
             }
             Spacer(modifier = Modifier.weight(0.5f))
         }
@@ -1322,15 +1458,14 @@ fun QwertyLayout(
                 contentColor = letterColor
             ) { onShiftClick() }
 
-            row3.forEach { key ->
+            val row = if (isUppercase) QWERTY_ROW_3_UPPER else QWERTY_ROW_3_LOWER
+            row.forEach { key ->
                 KeyTile(
-                    text = if (isUppercase) key else key.lowercase(),
+                    text = key,
                     modifier = Modifier.weight(1f),
                     containerColor = keyColor,
                     contentColor = letterColor
-                ) {
-                    onKeyInput(if (isUppercase) key else key.lowercase())
-                }
+                ) { onKeyInput(key) }
             }
 
             RepeatingDeleteKey(
@@ -1398,13 +1533,9 @@ fun PrimarySymbolsLayout(
     onTrackpadStateChange: (Boolean) -> Unit,
     onCursorMove: (Int) -> Unit
 ) {
-    val row1 = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-    val row2 = listOf("@", "#", "$", "%", "&", "-", "+", "(", ")", "/")
-    val row3 = listOf("*", "\"", "'", ":", ";", "!", "?")
-
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            row1.forEach { num ->
+            NUMBER_ROW.forEach { num ->
                 KeyTile(
                     text = num,
                     modifier = Modifier.weight(1f),
@@ -1416,7 +1547,7 @@ fun PrimarySymbolsLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            row2.forEach { sym ->
+            PRIMARY_SYM_ROW_2.forEach { sym ->
                 KeyTile(
                     text = sym,
                     modifier = Modifier.weight(1f),
@@ -1435,7 +1566,7 @@ fun PrimarySymbolsLayout(
                 contentColor = letterColor
             ) { onSwitchToSecondary() }
 
-            row3.forEach { sym ->
+            PRIMARY_SYM_ROW_3.forEach { sym ->
                 KeyTile(
                     text = sym,
                     modifier = Modifier.weight(1f),
@@ -1515,13 +1646,9 @@ fun SecondarySymbolsLayout(
     onTrackpadStateChange: (Boolean) -> Unit,
     onCursorMove: (Int) -> Unit
 ) {
-    val row1 = listOf("~", "`", "|", "•", "√", "π", "÷", "×", "¶", "Δ")
-    val row2 = listOf("¥", "£", "€", "¢", "^", "°", "=", "{", "}", "\\")
-    val row3 = listOf("_", "©", "®", "™", "✓", "[", "]")
-
     Column {
         Row(modifier = Modifier.fillMaxWidth()) {
-            row1.forEach { sym ->
+            SECONDARY_SYM_ROW_1.forEach { sym ->
                 KeyTile(
                     text = sym,
                     modifier = Modifier.weight(1f),
@@ -1533,7 +1660,7 @@ fun SecondarySymbolsLayout(
         Spacer(modifier = Modifier.height(4.dp))
 
         Row(modifier = Modifier.fillMaxWidth()) {
-            row2.forEach { sym ->
+            SECONDARY_SYM_ROW_2.forEach { sym ->
                 KeyTile(
                     text = sym,
                     modifier = Modifier.weight(1f),
@@ -1552,7 +1679,7 @@ fun SecondarySymbolsLayout(
                 contentColor = letterColor
             ) { onSwitchToPrimary() }
 
-            row3.forEach { sym ->
+            SECONDARY_SYM_ROW_3.forEach { sym ->
                 KeyTile(
                     text = sym,
                     modifier = Modifier.weight(1f),
@@ -1617,6 +1744,21 @@ fun SecondarySymbolsLayout(
         }
     }
 }
+
+private val NUMBER_ROW = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+private val QWERTY_ROW_1_UPPER = listOf("Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P")
+private val QWERTY_ROW_1_LOWER = listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p")
+private val QWERTY_ROW_2_UPPER = listOf("A", "S", "D", "F", "G", "H", "J", "K", "L")
+private val QWERTY_ROW_2_LOWER = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l")
+private val QWERTY_ROW_3_UPPER = listOf("Z", "X", "C", "V", "B", "N", "M")
+private val QWERTY_ROW_3_LOWER = listOf("z", "x", "c", "v", "b", "n", "m")
+
+private val PRIMARY_SYM_ROW_2 = listOf("@", "#", "$", "%", "&", "-", "+", "(", ")", "/")
+private val PRIMARY_SYM_ROW_3 = listOf("*", "\"", "'", ":", ";", "!", "?")
+
+private val SECONDARY_SYM_ROW_1 = listOf("~", "`", "|", "•", "√", "π", "÷", "×", "¶", "Δ")
+private val SECONDARY_SYM_ROW_2 = listOf("¥", "£", "€", "¢", "^", "°", "=", "{", "}", "\\")
+private val SECONDARY_SYM_ROW_3 = listOf("_", "©", "®", "™", "✓", "[", "]")
 
 @Composable
 fun BlueIconBadge(iconSymbol: String, onClick: () -> Unit) {

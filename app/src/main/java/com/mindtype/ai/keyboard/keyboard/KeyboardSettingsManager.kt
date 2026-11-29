@@ -50,11 +50,15 @@ class KeyboardSettingsManager(context: Context) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
 
-    fun getSettings(): KeyboardSettings = loadSettings()
+    fun getSettings(): KeyboardSettings = _settingsFlow.value
+
+    fun close() {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
 
     private fun loadSettings(): KeyboardSettings {
         val bgFile = File(appContext.filesDir, BG_IMAGE_FILENAME)
-        val hasImage = bgFile.exists() && prefs.getBoolean(KEY_HAS_BG_IMAGE, false)
+        val hasImage = prefs.getBoolean(KEY_HAS_BG_IMAGE, false) && bgFile.exists()
         val imagePath = if (hasImage) bgFile.absolutePath else null
 
         return KeyboardSettings(
@@ -153,8 +157,7 @@ class KeyboardSettingsManager(context: Context) {
                 .apply()
             _settingsFlow.value = loadSettings()
             true
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
             false
         }
     }

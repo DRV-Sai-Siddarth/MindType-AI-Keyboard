@@ -1,7 +1,6 @@
-
 package com.mindtype.ai.keyboard.ai;
 
-interface IAICallback {
+oneway interface IAICallback {
     void onTokenReceived(String token);
     void onError(String message);
     void onComplete();

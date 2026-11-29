@@ -5,7 +5,6 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Required on Android 11+ (API 30+) to bind to SpeechRecognizer -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
@@ -14,13 +13,13 @@
 
     <application
         android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="MindType AI"
-        android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.MindTypeAIKeyboard">
 
-        <!-- Main Companion Settings App -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true">
@@ -30,7 +29,6 @@
             </intent-filter>
         </activity>
 
-        <!-- System Keyboard Service (Main Process) -->
         <service
             android:name=".keyboard.CleverKeyboardService"
             android:exported="true"
@@ -44,14 +42,12 @@
                 android:resource="@xml/method" />
         </service>
 
-        <!-- Background AI Service (Runs on isolated :ai_engine process) -->
         <service
             android:name=".ai.AIEngineService"
             android:enabled="true"
             android:exported="false"
             android:process=":ai_engine" />
 
-        <!-- File Provider for Custom Stickers/GIFs -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

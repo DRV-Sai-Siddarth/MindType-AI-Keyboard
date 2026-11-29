@@ -9,8 +9,8 @@ class GroqApiKeyManager(context: Context) {
 
     private val appContext = context.applicationContext
 
-    private fun createPrefs(): SharedPreferences {
-        return try {
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        try {
             val masterKey = MasterKey.Builder(appContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
@@ -22,19 +22,19 @@ class GroqApiKeyManager(context: Context) {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             appContext.getSharedPreferences(FALLBACK_PREFS_NAME, Context.MODE_PRIVATE)
         }
     }
 
     fun saveApiKey(apiKey: String) {
-        createPrefs().edit()
+        prefs.edit()
             .putString(KEY_GROQ_API_KEY, apiKey.trim())
             .apply()
     }
 
     fun getApiKey(): String? {
-        return createPrefs().getString(KEY_GROQ_API_KEY, null)
+        return prefs.getString(KEY_GROQ_API_KEY, null)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
     }
@@ -42,19 +42,19 @@ class GroqApiKeyManager(context: Context) {
     fun hasApiKey(): Boolean = getApiKey() != null
 
     fun clearApiKey() {
-        createPrefs().edit()
+        prefs.edit()
             .remove(KEY_GROQ_API_KEY)
             .apply()
     }
 
     fun saveModel(modelId: String) {
-        createPrefs().edit()
+        prefs.edit()
             .putString(KEY_GROQ_MODEL, modelId.trim())
             .apply()
     }
 
     fun getModel(): String {
-        val saved = createPrefs().getString(KEY_GROQ_MODEL, DEFAULT_MODEL)
+        val saved = prefs.getString(KEY_GROQ_MODEL, DEFAULT_MODEL)
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_MODEL
 
@@ -67,20 +67,20 @@ class GroqApiKeyManager(context: Context) {
     }
 
     fun saveTargetLanguage(language: String) {
-        createPrefs().edit()
+        prefs.edit()
             .putString(KEY_TARGET_LANGUAGE, language.trim())
             .apply()
     }
 
     fun getTargetLanguage(): String {
-        return createPrefs().getString(KEY_TARGET_LANGUAGE, DEFAULT_TARGET_LANGUAGE)
+        return prefs.getString(KEY_TARGET_LANGUAGE, DEFAULT_TARGET_LANGUAGE)
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_TARGET_LANGUAGE
     }
 
     companion object {
-        private const val PREFS_NAME = "mindtype_secure_groq_prefs"
-        private const val FALLBACK_PREFS_NAME = "mindtype_groq_prefs_fallback"
+        const val PREFS_NAME = "mindtype_secure_groq_prefs"
+        const val FALLBACK_PREFS_NAME = "mindtype_groq_prefs_fallback"
         private const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val KEY_GROQ_MODEL = "groq_model"
         private const val KEY_TARGET_LANGUAGE = "target_language"

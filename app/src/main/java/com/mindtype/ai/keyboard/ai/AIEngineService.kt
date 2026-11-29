@@ -3,6 +3,7 @@ package com.mindtype.ai.keyboard.ai
 import android.app.Service
 import android.content.Intent
 import android.os.IBinder
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,10 +65,12 @@ class AIEngineService : Service() {
                     if (isActive) {
                         callback.onComplete()
                     }
-                } catch (e: CancellationException) {
-                    // Task cancelled intentionally by user or new request
+                } catch (_: CancellationException) {
+                    // Task cancelled intentionally by user or newer request
                 } catch (e: Exception) {
-                    callback.onError(e.localizedMessage ?: "Groq generation failed")
+                    runCatching {
+                        callback.onError(e.localizedMessage ?: "Groq generation failed")
+                    }
                 }
             }
         }
@@ -79,7 +82,7 @@ class AIEngineService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
-    private suspend fun streamGroqCompletion(
+    private fun streamGroqCompletion(
         apiKey: String,
         model: String,
         prompt: String,
@@ -105,7 +108,6 @@ class AIEngineService : Service() {
             put("temperature", 0.4)
             put("max_tokens", 512)
             put("stream", true)
-            // Keep reasoning concise for gpt-oss models so keyboard output streams immediately
             if (model.startsWith("openai/gpt-oss")) {
                 put("reasoning_effort", "low")
             }
@@ -115,16 +117,18 @@ class AIEngineService : Service() {
             .url(GROQ_CHAT_COMPLETIONS_URL)
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
         val call = httpClient.newCall(request)
+        val tokenBuffer = StringBuilder(128)
+        var lastFlushMs = SystemClock.elapsedRealtime()
+
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val errorBody = response.body?.string().orEmpty()
-                    val parsedError = extractGroqErrorMessage(response.code, errorBody)
-                    throw IOException(parsedError)
+                    throw IOException(extractGroqErrorMessage(response.code, errorBody))
                 }
 
                 val source = response.body?.source()
@@ -145,8 +149,19 @@ class AIEngineService : Service() {
                     val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
                     val token = delta.optString("content", "")
                     if (token.isNotEmpty()) {
-                        callback.onTokenReceived(token)
+                        tokenBuffer.append(token)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastFlushMs >= IPC_BATCH_INTERVAL_MS || tokenBuffer.length >= IPC_BATCH_CHAR_THRESHOLD) {
+                            callback.onTokenReceived(tokenBuffer.toString())
+                            tokenBuffer.setLength(0)
+                            lastFlushMs = now
+                        }
                     }
+                }
+
+                if (tokenBuffer.isNotEmpty() && serviceScope.isActive) {
+                    callback.onTokenReceived(tokenBuffer.toString())
+                    tokenBuffer.setLength(0)
                 }
             }
         } finally {
@@ -165,7 +180,7 @@ class AIEngineService : Service() {
             } else {
                 "Groq API request failed with HTTP $code"
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             when (code) {
                 401 -> "Invalid Groq API Key (401). Please check your key in MindType settings."
                 429 -> "Groq rate limit exceeded (429). Try again shortly."
@@ -178,10 +193,15 @@ class AIEngineService : Service() {
         super.onDestroy()
         activeJob?.cancel()
         serviceScope.cancel()
+        httpClient.dispatcher.executorService.shutdown()
+        httpClient.connectionPool.evictAll()
     }
 
     companion object {
         private const val GROQ_CHAT_COMPLETIONS_URL =
             "https://api.groq.com/openai/v1/chat/completions"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val IPC_BATCH_INTERVAL_MS = 65L
+        private const val IPC_BATCH_CHAR_THRESHOLD = 48
     }
 }
